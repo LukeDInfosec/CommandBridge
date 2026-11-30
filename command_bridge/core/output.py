@@ -522,6 +522,129 @@ class OutputMixin:
         if report:
             self.console.append_ansi(report + "\n")
 
+    def _offer_smartfuzz_401_bypass(self, exit_code):
+        """If SmartFuzz saved 401s, offer to run access-bypass tricks on them."""
+        from pathlib import Path as _Path
+        cmd = (self.current_command or "").lower()
+        if "smartfuzz" not in cmd:
+            return
+        if getattr(self, "_bypass_thread", None) is not None:
+            return
+        f = _Path(self.output_dir) / "401.txt"
+        try:
+            if not (f.is_file() and f.stat().st_size > 0):
+                return
+            urls = [ln.strip() for ln in f.read_text(errors="replace").splitlines()
+                    if ln.strip()]
+        except Exception:
+            return
+        if not urls:
+            return
+
+        from PyQt6.QtWidgets import QMessageBox
+        reply = QMessageBox.question(
+            self, "401 endpoints found",
+            f"SmartFuzz recorded {len(urls)} endpoint(s) that returned 401 "
+            f"Unauthorized, saved to:\n{f}\n\n"
+            f"Run the access-control bypass tricks (header spoofing, method "
+            f"and path tricks) against them now? Anything that gets through "
+            f"will be highlighted in green.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._run_401_bypass(urls)
+
+    def _run_401_bypass(self, urls):
+        """Run BYPASS_TRICKS over a list of URLs on a worker thread."""
+        from PyQt6.QtCore import QThread, QObject, pyqtSignal
+        from command_bridge.modules.coffee_break import BYPASS_TRICKS
+        import urllib.parse as _urlparse
+
+        self.goto_tab("console")
+        self.console.append_ansi(
+            f"\n[*] Running access-control bypass against {len(urls)} "
+            f"401 endpoint(s)…\n")
+
+        class _Worker(QObject):
+            line = pyqtSignal(str)
+            done = pyqtSignal(int, int)
+
+            def run(self):
+                try:
+                    import requests
+                except Exception:
+                    self.line.emit("[!] The 'requests' library is not "
+                                   "available — cannot run the bypass.")
+                    self.done.emit(0, 0)
+                    return
+                session = requests.Session()
+                session.verify = False
+                try:
+                    requests.packages.urllib3.disable_warnings()
+                except Exception:
+                    pass
+                tested = bypassed = 0
+                for url in urls[:50]:
+                    parsed = _urlparse.urlparse(url)
+                    origin = f"{parsed.scheme}://{parsed.netloc}"
+                    path = parsed.path or "/"
+                    try:
+                        base = session.get(url, timeout=12,
+                                           allow_redirects=False)
+                        base_status = base.status_code
+                    except Exception as exc:
+                        self.line.emit(f"  [skip] {url}: {exc}")
+                        continue
+                    self.line.emit(f"\n  Target: {url}  (baseline {base_status})")
+                    for label, build in BYPASS_TRICKS:
+                        headers, method, target_path = build(path)
+                        probe = (origin + target_path
+                                 if target_path.startswith("/")
+                                 else origin + "/" + target_path)
+                        try:
+                            resp = session.request(
+                                method, probe, headers=headers,
+                                allow_redirects=False, timeout=12)
+                        except Exception:
+                            continue
+                        tested += 1
+                        worked = (resp.status_code < 400
+                                  and resp.status_code != base_status)
+                        if worked:
+                            bypassed += 1
+                            # [OK] is coloured green by the console.
+                            self.line.emit(
+                                f"[OK]     BYPASSED via {label}: {method} "
+                                f"{probe} → HTTP {resp.status_code}")
+                self.done.emit(tested, bypassed)
+
+        self._bypass_thread = QThread()
+        self._bypass_worker = _Worker()
+        self._bypass_worker.moveToThread(self._bypass_thread)
+        self._bypass_thread.started.connect(self._bypass_worker.run)
+        self._bypass_worker.line.connect(
+            lambda text: self.console.append_ansi(text + "\n"))
+        self._bypass_worker.done.connect(self._on_401_bypass_done)
+        self._bypass_thread.start()
+
+    def _on_401_bypass_done(self, tested, bypassed):
+        try:
+            self._bypass_thread.quit()
+            self._bypass_thread.wait(3000)
+        except Exception:
+            pass
+        self._bypass_thread = None
+        self._bypass_worker = None
+        if bypassed:
+            self.console.append_ansi(
+                f"\n[OK]     {bypassed} of {tested} attempt(s) bypassed the "
+                f"401 — review the green lines above.\n")
+        else:
+            self.console.append_ansi(
+                f"\n[i] None of the {tested} bypass attempt(s) got through; "
+                f"the 401 restrictions held.\n")
+
     def on_command_finished(self, exit_code):
         """Handle command completion"""
         # Capture and clear any pending "skip current task" request so we can
@@ -575,6 +698,13 @@ class OutputMixin:
                 self.console.append_ansi(f"[i] CVE check failed: {e}\n")
             except Exception:
                 pass
+
+        # After SmartFuzz, if any endpoint answered 401 it was saved to
+        # 401.txt — offer to run the access-bypass tricks over them.
+        try:
+            self._offer_smartfuzz_401_bypass(exit_code)
+        except Exception:
+            pass
 
         scan_name = self.get_action_display_name(self.current_command)
         # For ffuf we already print a dedicated summary (hits or "no matching
