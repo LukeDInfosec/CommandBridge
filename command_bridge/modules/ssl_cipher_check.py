@@ -120,9 +120,10 @@ def ok(label):
 def print_vuln_block(vuln_name, description, matches):
     print(f"{BOLD}{RED}Vulnerable — {vuln_name}{RESET}")
     print(f"{DIM}  {description}{RESET}")
+    # The trailing key size (256/128) is noise in the listing — the suite name
+    # already carries AES_256/AES_128, so just print the suite.
     for cipher, key_size in sorted(matches.items(), key=lambda x: (-(x[1] or 0), x[0])):
-        bits = f"  {key_size}" if key_size else ""
-        print(f"  {cipher}{YELLOW}{bits}{RESET}")
+        print(f"  {cipher}")
     print()
 
 
@@ -610,8 +611,7 @@ def main():
             tag  = f"  {DIM}(deprecated){RESET}" if dep else ""
             print(f"\n  {vcol}{BOLD}{ver}{RESET}{tag}")
             for cipher, key_size in sorted(accepted[ver], key=lambda x: (-(x[1] or 0), x[0])):
-                bits = f"  {key_size}" if key_size else ""
-                print(f"    {cipher}{YELLOW}{bits}{RESET}")
+                print(f"    {cipher}")
 
     # ── Summary ───────────────────────────────────────────────────────────────
     print(f"\n{BOLD}{'═' * 62}{RESET}")

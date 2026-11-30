@@ -372,8 +372,9 @@ class WebTestingMixin:
             captured_response_text + "\n\n"
         )
         
-        report_para = self._generate_security_report_paragraph(issues, url)
-
+        # No stock report prose — the "Summary of Issues" above already states,
+        # in one sentence each, what was detected and why it is a
+        # misconfiguration. The captured request/response follow as evidence.
         final_parts = []
         if det_block:
             final_parts.append(det_block)
@@ -381,180 +382,10 @@ class WebTestingMixin:
             final_parts.append(miss_block)
         if summary_block:
             final_parts.append(summary_block)
-        if report_para:
-            final_parts.append(report_para)
         final_parts.append(req_block)
         final_parts.append(resp_block)
 
         self.console.append_ansi("".join(final_parts))
-
-    def _generate_security_report_paragraph(self, issues: list, url: str) -> str:
-        """Return a British English, past-tense penetration test report paragraph."""
-        if not issues:
-            para = (
-                f"During the engagement, the consultant examined the HTTP response headers returned by the "
-                f"target application hosted at {url}. The review indicated that all assessed security headers "
-                f"were present and correctly configured in accordance with current best-practice guidance. "
-                f"No remediation was required in respect of the HTTP security header configuration at the "
-                f"time of testing."
-            )
-            return f"\n{para}\n\n"
-
-        joined = " ".join(issues).lower()
-
-        findings_sentences = []
-
-        # HSTS
-        if "strict-transport-security" in joined or "hsts" in joined:
-            if "missing" in joined and "hsts" in joined or ("hsts missing" in joined):
-                findings_sentences.append(
-                    "The Strict-Transport-Security (HSTS) header was absent from the server response, "
-                    "meaning the application did not instruct browsers to enforce HTTPS-only communication; "
-                    "this omission rendered users susceptible to SSL-stripping and protocol-downgrade attacks."
-                )
-            else:
-                findings_sentences.append(
-                    "The Strict-Transport-Security (HSTS) header was present but misconfigured; the "
-                    "max-age directive did not meet the recommended minimum of one year and/or the "
-                    "includeSubDomains directive was absent, thereby leaving subdomains unprotected."
-                )
-
-        # CSP
-        if "content-security-policy" in joined or "csp" in joined:
-            if "csp missing" in joined or ("csp" in joined and "missing" in joined):
-                findings_sentences.append(
-                    "No Content Security Policy (CSP) header was observed in the server response, "
-                    "leaving the application without a browser-enforced mechanism to restrict the "
-                    "sources from which scripts, styles, and other resources could be loaded, thereby "
-                    "increasing exposure to cross-site scripting (XSS) and data-injection attacks."
-                )
-            else:
-                csp_details = []
-                if "unsafe-inline" in joined:
-                    csp_details.append("permitted inline script execution via the 'unsafe-inline' directive")
-                if "wildcard" in joined or ("csp" in joined and "*" in joined):
-                    csp_details.append("employed wildcard source definitions which negated the policy's protective intent")
-                detail_str = "; it " + " and ".join(csp_details) if csp_details else ""
-                findings_sentences.append(
-                    f"A Content Security Policy header was identified{detail_str}; the policy configuration "
-                    f"did not align with OWASP best-practice guidance and required tightening to afford "
-                    f"meaningful protection against cross-site scripting."
-                )
-
-        # Duplicate headers
-        if "duplicate" in joined:
-            findings_sentences.append(
-                "One or more security headers were transmitted multiple times within a single HTTP response; "
-                "browser behaviour when processing duplicate headers is inconsistent and browsers may honour "
-                "only one instance, potentially nullifying the intended security control."
-            )
-
-        # X-Frame-Options
-        if "x-frame-options" in joined:
-            if "missing" in joined and "x-frame-options" in joined:
-                findings_sentences.append(
-                    "The X-Frame-Options header was not present and no frame-ancestors directive was "
-                    "defined within the Content Security Policy, meaning the application could be "
-                    "embedded within a third-party iframe and was therefore susceptible to clickjacking attacks."
-                )
-            else:
-                findings_sentences.append(
-                    "The X-Frame-Options header was present but its value was not set to an accepted "
-                    "directive (DENY or SAMEORIGIN), which reduced the effectiveness of clickjacking "
-                    "protections afforded to end users."
-                )
-
-        # X-Content-Type-Options
-        if "x-content-type-options" in joined:
-            findings_sentences.append(
-                "The X-Content-Type-Options header was either absent or not set to 'nosniff', "
-                "permitting browsers to perform MIME-type sniffing on server responses; this behaviour "
-                "could be exploited to cause user-agent content misinterpretation and facilitate "
-                "cross-site scripting in certain contexts."
-            )
-
-        # X-Permitted-Cross-Domain-Policies
-        if "x-permitted-cross-domain-policies" in joined:
-            findings_sentences.append(
-                "The X-Permitted-Cross-Domain-Policies header was absent or misconfigured; without "
-                "an explicit 'none' or 'master-only' policy, legacy Adobe Flash and PDF plug-ins "
-                "could retrieve a cross-domain policy file and access content across domain boundaries."
-            )
-
-        # Server version disclosure
-        if "server header discloses" in joined or "version" in joined and "server" in joined:
-            findings_sentences.append(
-                "The Server response header disclosed precise software version information, providing "
-                "an attacker with intelligence that could be used to identify publicly known "
-                "vulnerabilities affecting the underlying web server technology."
-            )
-
-        # CORS
-        if "cors" in joined:
-            if "credentials" in joined and "wildcard" in joined:
-                findings_sentences.append(
-                    "The application was configured to return the Access-Control-Allow-Origin header "
-                    "with a wildcard value in conjunction with Access-Control-Allow-Credentials: true; "
-                    "this combination, whilst rejected by modern browsers, represented a misconfiguration "
-                    "that should be remediated by specifying explicit trusted origins."
-                )
-            else:
-                findings_sentences.append(
-                    "The Cross-Origin Resource Sharing (CORS) configuration permitted requests from any "
-                    "origin via the Access-Control-Allow-Origin: * directive; it was recommended that "
-                    "this be restricted to explicitly enumerated, trusted origins to prevent "
-                    "unauthorised cross-origin data access."
-                )
-
-        # Cookie flags
-        if "set-cookie" in joined and "flag" in joined:
-            cookie_missing = []
-            if "secure" in joined and "missing flags" in joined:
-                cookie_missing.append("Secure")
-            if "httponly" in joined and "missing flags" in joined:
-                cookie_missing.append("HttpOnly")
-            if "samesite" in joined and "missing flags" in joined:
-                cookie_missing.append("SameSite")
-            if cookie_missing:
-                flags_str = ", ".join(cookie_missing)
-                findings_sentences.append(
-                    f"Session cookies issued by the application were observed to be missing the "
-                    f"{flags_str} attribute(s); the absence of these flags increased the risk of "
-                    f"cookie theft via network interception, JavaScript access, and cross-site "
-                    f"request forgery respectively."
-                )
-            else:
-                findings_sentences.append(
-                    "Session cookies were identified that lacked one or more recommended security "
-                    "attributes, increasing the risk of session hijacking and cross-site request "
-                    "forgery attacks."
-                )
-
-        # Cache-Control
-        if "cache-control" in joined and "no-store" in joined:
-            findings_sentences.append(
-                "The Cache-Control header was not configured appropriately for responses containing "
-                "session state or sensitive data; the absence of the no-store or private directive "
-                "meant that responses could be cached by intermediate proxies, potentially exposing "
-                "sensitive information to subsequent users of shared infrastructure."
-            )
-
-        # Build the full paragraph
-        findings_text = " ".join(findings_sentences)
-        count = len(issues)
-        issue_word = "issue was" if count == 1 else "issues were"
-        opening = (
-            f"During the engagement, the consultant examined the HTTP response headers returned by the "
-            f"target application hosted at {url}. The review identified {count} security header "
-            f"{issue_word} present, as detailed below. "
-        )
-        closing = (
-            "It was recommended that the development and infrastructure teams address the identified "
-            "deficiencies in accordance with OWASP guidance and industry best practice to improve the "
-            "security posture of the application and reduce exposure to client-side attack vectors."
-        )
-        para = opening + findings_text + " " + closing
-        return f"\n{para}\n\n"
 
     def jwt_decode_prompt(self):
         """Prompt for a JWT, decode it locally, print to console, and save to disk."""
@@ -1322,15 +1153,15 @@ class WebTestingMixin:
             reason = resp.reason
             resp_headers = resp.getheaders()
             http_ver = "HTTP/1.1" if resp.version == 11 else "HTTP/1.0"
+            location = resp.getheader("Location", "") or ""
             conn.close()
         except (ConnectionRefusedError, socket.timeout, socket.gaierror, OSError) as e:
             self.console.append_ansi(
                 f"[i] Could not reach http://{host_hdr} — {e}\n"
             )
             self.console.append_ansi(
-                "    Plain HTTP is not being served here. If the site is only "
-                "reachable over HTTPS, there is no cleartext request to "
-                "intercept — a valid HTTPS-only posture.\n"
+                "[✔] NOT VULNERABLE — plain HTTP is not served, so there is no "
+                "cleartext request to intercept (HTTPS-only posture).\n"
             )
             return
 
@@ -1347,6 +1178,28 @@ class WebTestingMixin:
         for name, value in resp_headers:
             self.console.append_ansi(f"{name}: {value}\n")
         self.console.append_ansi("\n")
+
+        # ── Verdict (red = vulnerable, green = not) ─────────────────────────
+        from urllib.parse import urlparse as _vp
+        dest_scheme = (_vp(location).scheme or "").lower() if location else ""
+        if 300 <= status < 400 and dest_scheme == "https":
+            self.console.append_ansi(
+                f"[✖] VULNERABLE — the HTTP→HTTPS redirect ({status}) is "
+                f"delivered over cleartext HTTP, so the initial request is "
+                f"interceptable (SSL-strip / MITM).\n")
+        elif 300 <= status < 400 and location:
+            self.console.append_ansi(
+                f"[✖] VULNERABLE — the HTTP URL redirects ({status}) but NOT "
+                f"to https:// (scheme: {dest_scheme or 'relative/unknown'}); "
+                f"the request stays in cleartext.\n")
+        elif status == 200:
+            self.console.append_ansi(
+                "[✖] VULNERABLE — content is served directly over plain HTTP "
+                "(200) with no HTTPS redirect; the response is interceptable.\n")
+        else:
+            self.console.append_ansi(
+                f"[✔] NOT VULNERABLE — no cleartext HTTP→HTTPS redirect: the "
+                f"server answered {status} with no redirect to an HTTP page.\n")
 
     def run_insecure_redirect_scan(self):
         """Test the current target for unvalidated / open redirects.
