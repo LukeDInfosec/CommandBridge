@@ -373,7 +373,10 @@ class WebTabMixin:
             # --no-spinner: without it, dalfox's spinner animation writes
             # carriage-return updates straight to the console, which our
             # console widget renders as a flood of separate lines.
-            ("Dalfox Scan", "web_dalfox", "dalfox url {TARGET} --skip-bav --no-spinner -o {SAFE_TARGET}_dalfox.txt"),
+            # --worker 5: dalfox defaults to 100 concurrent workers, which is
+            # loud and hard on a target; cap it at 5 by default (right-click to
+            # change).
+            ("Dalfox Scan", "web_dalfox", "dalfox url {TARGET} --worker 5 --skip-bav --no-spinner -o {SAFE_TARGET}_dalfox.txt"),
             # Paramspider always writes a ./results/<domain>.txt file internally.
             # We normalise the domain via {TARGET_HOST}, auto-create the results
             # folder inside the configured output directory, and capture stdout
