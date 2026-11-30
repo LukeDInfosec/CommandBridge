@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import json
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -818,24 +819,74 @@ class ExternalsMixin:
             )
             return
 
+        list_path = str(base_dir / list_name)
+        out_path = str(base_dir / "icmp_timestamp_affected.txt")
+
+        # hping3 needs raw sockets, i.e. root. The GUI console has no stdin, so
+        # `sudo` (interactive) can never read a password here and `sudo -n`
+        # fails outright on a box without passwordless sudo — which is why the
+        # old check reported "No hosts disclosed" on hosts that are plainly
+        # affected. The whole loop is written to a temp script and run ONCE as
+        # root through the best escalation available: already-root, then
+        # passwordless sudo, then pkexec (which raises the desktop's own
+        # graphical password dialog — the one way to authenticate from a GUI
+        # with no terminal). One prompt, not one per host.
+        #
+        # Detection matches the proven manual command
+        # `hping3 --icmp --icmptype 13 -c 3 <ip>`: if the host answers a
+        # timestamp request (ICMP type 13) with a timestamp reply, hping3
+        # prints an "ICMP timestamp:" line carrying the host's clock — that
+        # reply IS the disclosure (CVE-1999-0524).
+        payload = r'''affected=""
+first=1
+while IFS= read -r ip; do
+  ip=$(printf '%s' "$ip" | tr -d '\r' | awk '{$1=$1};1')
+  [ -z "$ip" ] && continue
+  out=$(timeout 15 hping3 --icmp --icmptype 13 -c 3 "$ip" 2>&1)
+  if printf '%s' "$out" | grep -qi 'ICMP timestamp'; then
+    if [ "$first" -eq 1 ]; then
+      echo "===== Sample ICMP timestamp reply ($ip) ====="
+      printf '%s\n\n' "$out"
+      first=0
+    fi
+    if [ -z "$affected" ]; then affected="$ip"; else affected="$affected, $ip"; fi
+  fi
+done < "$1"
+echo
+echo '=== ICMP Timestamp Request Remote Date Disclosure (CVE-1999-0524) ==='
+if [ -n "$affected" ]; then
+  echo 'VULNERABLE - these hosts replied to an ICMP Timestamp request (type 13)'
+  echo 'and disclosed their system clock:'
+  echo "$affected"
+  echo "$affected" > "$2"
+  echo
+  echo "[i] Saved to $2"
+else
+  echo 'Not vulnerable - no host replied to an ICMP Timestamp request.'
+fi
+'''
         cmd = (
-            "if command -v hping3 >/dev/null 2>&1; then "
-            f"list={list_name}; "
-            "if [ ! -s \"$list\" ]; then echo \"No hosts in $list\"; exit 1; fi; "
-            "affected=\"\"; first=1; "
-            "while read ip; do "
-            "[ -z \"$ip\" ] && continue; "
-            "out=$(timeout 15 sudo -n hping3 \"$ip\" --icmp --icmp-ts -c 1 -V 2>&1); "
-            "if echo \"$out\" | grep -qi 'ICMP timestamp'; then "
-            "if [ \"$first\" -eq 1 ]; then echo \"===== Sample ICMP timestamp reply ($ip) =====\"; echo \"$out\"; echo; first=0; fi; "
-            "if [ -z \"$affected\" ]; then affected=\"$ip\"; else affected=\"$affected, $ip\"; fi; "
+            "if ! command -v hping3 >/dev/null 2>&1; then "
+            "echo 'Error: hping3 is not installed (command not found). "
+            "Install with: sudo apt install hping3'; exit 0; fi; "
+            f"LIST={shlex.quote(list_path)}; OUT={shlex.quote(out_path)}; "
+            "if [ ! -s \"$LIST\" ]; then echo \"No hosts in $LIST\"; exit 0; fi; "
+            "TMP=$(mktemp /tmp/cb_icmp_ts_XXXXXX.sh); "
+            f"cat > \"$TMP\" <<'CB_ICMP_EOF'\n{payload}CB_ICMP_EOF\n"
+            "SH=$(command -v sh); "
+            "if [ \"$(id -u)\" = 0 ]; then "
+            "\"$SH\" \"$TMP\" \"$LIST\" \"$OUT\"; "
+            "elif sudo -n true 2>/dev/null; then "
+            "sudo -n \"$SH\" \"$TMP\" \"$LIST\" \"$OUT\"; "
+            "elif command -v pkexec >/dev/null 2>&1; then "
+            "echo '[*] hping3 needs root - a graphical password dialog should appear (pkexec)...'; "
+            "pkexec \"$SH\" \"$TMP\" \"$LIST\" \"$OUT\"; "
+            "rc=$?; [ \"$rc\" -ne 0 ] && echo \"[!] pkexec did not run (exit $rc) - the dialog may have been cancelled, or no polkit agent is running. Alternatively enable passwordless sudo for hping3.\"; "
+            "else "
+            "echo '[!] hping3 needs root and this box has neither passwordless sudo nor pkexec.'; "
+            "echo '    Either add a sudoers rule for hping3, or install polkit (pkexec).'; "
             "fi; "
-            "done < \"$list\"; "
-            "echo; echo '=== ICMP Timestamp Request Remote Date Disclosure ==='; "
-            "if [ -n \"$affected\" ]; then echo 'Affected Hosts:'; echo \"$affected\"; "
-            "echo \"$affected\" > icmp_timestamp_affected.txt; echo; echo '[i] Saved to icmp_timestamp_affected.txt'; "
-            "else echo 'No hosts disclosed ICMP timestamps. If every host errored, ensure passwordless sudo for hping3 (the GUI cannot answer a sudo password prompt).'; fi; "
-            "else echo 'Error: hping3 is not installed (command not found). Install with: sudo apt install hping3'; fi"
+            "rm -f \"$TMP\""
         )
         self._run_externals_command(cmd, "Externals ICMP Timestamp Disclosure")
 
