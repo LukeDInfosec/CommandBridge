@@ -192,12 +192,43 @@ class TargetTabMixin:
         self.versions_btn.clicked.connect(self.run_update_versions)
         tools_btn_row.addWidget(self.versions_btn)
 
+        # Update CVE Data — pulls the CVE knowledge base behind the service /
+        # version findings (nmap results) from the NVD API into a local cache.
+        # It is the counterpart to Update Version Data: no point knowing the
+        # latest releases if the "which versions are vulnerable" table never
+        # moves.
+        self.cves_btn = QPushButton("\U0001F6E1 Update CVE Data")
+        self.cves_btn.setObjectName("secondaryButton")
+        self.cves_btn.setMinimumHeight(38)
+        self.cves_btn.setCursor(
+            QtGui.QCursor(QtCore.Qt.CursorShape.PointingHandCursor))
+        self.cves_btn.setToolTip(
+            "Fetches CVEs for the services Command Bridge fingerprints "
+            "(RouterOS, OpenSSH, Apache, nginx, Samba, Exim, Tomcat, "
+            "databases and more) from the NVD API and caches them in "
+            "~/.config/CommandBridge. After this, an nmap scan flags a "
+            "vulnerable version from the live CVE data, not just the built-in "
+            "table.\n\n"
+            "Why a button: like Update Version Data, this is an outbound "
+            "request to a third party (NVD only) and carries no target "
+            "information. NVD's free tier is rate-limited, so it takes a few "
+            "minutes; set CB_NVD_API_KEY to an NVD API key to speed it up.")
+        self.cves_btn.clicked.connect(self.run_update_cves)
+        tools_btn_row.addWidget(self.cves_btn)
+
         tools_layout.addLayout(tools_btn_row)
         self.versions_age = QLabel("")
         self.versions_age.setObjectName("autoDesc")
         self.versions_age.setWordWrap(True)
         tools_layout.addWidget(self.versions_age)
         self._refresh_version_age()
+
+        self.cves_age = QLabel("")
+        self.cves_age.setObjectName("autoDesc")
+        self.cves_age.setWordWrap(True)
+        tools_layout.addWidget(self.cves_age)
+        self._refresh_cve_age()
+
         tools_group.layout().addLayout(tools_layout)
         return tools_group
 
@@ -614,6 +645,92 @@ class TargetTabMixin:
             self.console.append_ansi(
                 "    Every reference link resolved.\n")
         self._refresh_version_age()
+
+    # ── CVE catalogue ────────────────────────────────────────────────────
+    def _refresh_cve_age(self):
+        """Say how large/old the cached CVE data is, in plain words."""
+        try:
+            from command_bridge.modules import cve_catalog
+            data = cve_catalog.load()
+            age = cve_catalog.age_days(data)
+            count = cve_catalog.cve_count(data)
+        except Exception:                               # noqa: BLE001
+            return
+        if not count or age is None:
+            self.cves_age.setText(
+                "No CVE data yet — nmap findings use the built-in table "
+                "and link unmatched versions to NVD. Press Update CVE Data to "
+                "flag from live NVD data too.")
+            return
+        when = ("today" if age < 1 else "yesterday" if age < 2
+                else f"{int(age)} days ago")
+        stale = "  — worth refreshing" if age > 30 else ""
+        self.cves_age.setText(
+            f"{count} CVEs cached, last updated {when}.{stale}")
+
+    def run_update_cves(self):
+        """Fetch CVE data from NVD on a worker thread (minutes, rate-limited)."""
+        from PyQt6.QtCore import QThread, QObject, pyqtSignal
+        from command_bridge.modules import cve_catalog
+
+        if getattr(self, "_cves_thread", None) is not None:
+            self.console.append_ansi("[i] A CVE refresh is already running.\n")
+            return
+
+        self.goto_tab("console")
+        self.console.append_ansi(
+            "\n[i] Updating CVE data. This contacts the NVD API only and "
+            "sends no target information. On NVD's free tier it takes a few "
+            "minutes.\n")
+        self.cves_btn.setEnabled(False)
+
+        class _Worker(QObject):
+            line = pyqtSignal(str)
+            done = pyqtSignal(object, str)
+
+            def run(self):
+                try:
+                    summary = cve_catalog.refresh(
+                        report=lambda text: self.line.emit(text))
+                    self.done.emit(summary, "")
+                except Exception as exc:                # noqa: BLE001
+                    self.done.emit(None, f"{type(exc).__name__}: {exc}")
+
+        self._cves_thread = QThread()
+        self._cves_worker = _Worker()
+        self._cves_worker.moveToThread(self._cves_thread)
+        self._cves_thread.started.connect(self._cves_worker.run)
+        self._cves_worker.line.connect(
+            lambda text: self.console.append_ansi(text + "\n"))
+        self._cves_worker.done.connect(self._on_cves_done)
+        self._cves_thread.start()
+
+    def _on_cves_done(self, summary, error):
+        try:
+            self._cves_thread.quit()
+            self._cves_thread.wait(3000)
+        except Exception:                               # noqa: BLE001
+            pass
+        self._cves_thread = None
+        self._cves_worker = None
+        self.cves_btn.setEnabled(True)
+
+        if error:
+            self.console.append_ansi(
+                f"[!] CVE refresh failed: {error}\n"
+                f"    nmap findings still use the built-in table and NVD "
+                f"links; they just will not draw on the live CVE cache.\n")
+            self._refresh_cve_age()
+            return
+        self.console.append_ansi(
+            f"[+] CVE data updated: {summary['cves']} CVEs across "
+            f"{summary['products']} products.\n")
+        if summary.get("failed"):
+            self.console.append_ansi(
+                f"    {len(summary['failed'])} product(s) could not be "
+                f"fetched (often NVD rate-limiting — try again, or set "
+                f"CB_NVD_API_KEY): {', '.join(summary['failed'][:10])}\n")
+        self._refresh_cve_age()
 
     # ── UAT mode ─────────────────────────────────────────────────────────
     def show_uat_coverage(self):
