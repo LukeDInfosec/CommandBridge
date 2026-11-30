@@ -480,6 +480,48 @@ class OutputMixin:
         else:
             self.console.append_ansi(text + ("\n" if newline else ""))
 
+    def _read_nmap_output(self, cmd):
+        """Read the nmap -oN/-oG/-oX output file this command wrote, if any."""
+        import re as _re
+        from pathlib import Path as _Path
+        m = _re.search(r"-o[NGX]\s+(\S+)", cmd)
+        if not m:
+            return ""
+        name = m.group(1).strip("'\"")
+        candidates = [_Path(name)]
+        try:
+            candidates.append(_Path(self.output_dir) / name)
+        except Exception:
+            pass
+        for p in candidates:
+            try:
+                if p.is_file():
+                    return p.read_text(errors="replace")
+            except Exception:
+                continue
+        return ""
+
+    def _summarize_nmap_cves_if_applicable(self, exit_code):
+        """After an nmap run, flag any known-vulnerable service versions.
+
+        Reads the scan's own -oN output (which carries the -sV versions and
+        -sC script results), matches it against the service CVE knowledge
+        base, and prints a severity-tagged summary the console colours.
+        """
+        cmd = self.current_command or ""
+        # Only nmap, and skip the lightweight host-discovery sweeps (-sn) that
+        # carry no version information to judge.
+        if "nmap" not in cmd or " -sn" in f" {cmd} ":
+            return
+        text = self._read_nmap_output(cmd)
+        if not text:
+            return
+        from command_bridge.modules import service_cve
+        findings, reviews = service_cve.analyze(text)
+        report = service_cve.format_report(findings, reviews)
+        if report:
+            self.console.append_ansi(report + "\n")
+
     def on_command_finished(self, exit_code):
         """Handle command completion"""
         # Capture and clear any pending "skip current task" request so we can
@@ -521,6 +563,19 @@ class OutputMixin:
             except Exception:
                 pass
  
+        # Flag known-vulnerable service versions in nmap output. This is the
+        # thing that makes an nmap scan say more than "port open": an
+        # unpatched RouterOS / vsftpd backdoor / Apache path-traversal version
+        # is a finding on its own, and the scanner should say so rather than
+        # leaving the operator to paste it into Nessus.
+        try:
+            self._summarize_nmap_cves_if_applicable(exit_code)
+        except Exception as e:
+            try:
+                self.console.append_ansi(f"[i] CVE check failed: {e}\n")
+            except Exception:
+                pass
+
         scan_name = self.get_action_display_name(self.current_command)
         # For ffuf we already print a dedicated summary (hits or "no matching
         # results"), so avoid adding the generic "[ffuf] has been completed."
