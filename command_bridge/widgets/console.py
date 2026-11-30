@@ -431,11 +431,14 @@ class EnhancedConsole(QTextEdit):
             sev_m = severity_tag_pattern.match(stripped)
             if sev_m:
                 severity = sev_m.group(1)
+                # Severity → colour: Low green, Medium orange, High red,
+                # Critical purple. Purple is not a semantic palette role, so it
+                # is a fixed hex that reads on every (dark) theme.
                 sev_color = {
-                    "CRITICAL": self._colors["server"],
-                    "HIGH": self._colors["server"],
-                    "MEDIUM": self._colors["client"],
-                    "LOW": self._colors["redirect"],
+                    "CRITICAL": "#a855f7",                 # purple
+                    "HIGH":     self._colors["server"],    # red
+                    "MEDIUM":   self._colors["client"],    # orange
+                    "LOW":      self._colors["ok"],        # green
                 }[severity]
                 escaped = _keep_spacing(html.escape(line.expandtabs(4)))
                 formatted_lines.append(
@@ -604,10 +607,15 @@ class EnhancedConsole(QTextEdit):
         selected on screen, in every target application.
         """
         cursor = self.textCursor()
-        # QTextCursor.selectedText() uses U+2029 (paragraph separator) for
-        # line breaks instead of '\n' — normalise so pasted text has real
-        # newlines.
-        plain = cursor.selectedText().replace(' ', '\n')
+        # QTextCursor.selectedText() does NOT use '\n': it uses U+2029
+        # (paragraph separator) between blocks AND U+2028 (line separator)
+        # for the <br> the console emits after every line. Replacing only
+        # one left the other in place, which is why a copied Burp-style
+        # request pasted onto a single line. Normalise both to real newlines.
+        plain = (cursor.selectedText()
+                 .replace('\u2029', '\n')
+                 .replace('\u2028', '\n')
+                 .replace('\r', '\n'))
         mime = QMimeData()
         mime.setText(plain)
         return mime
