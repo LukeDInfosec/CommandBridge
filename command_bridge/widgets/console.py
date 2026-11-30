@@ -452,6 +452,17 @@ class EnhancedConsole(QTextEdit):
                 changed = True
                 continue
 
+            # [REVIEW] — a versioned service with no confident CVE match, shown
+            # in the info colour so it reads as "look at this", not "safe".
+            if stripped.startswith('[REVIEW]'):
+                escaped = _keep_spacing(html.escape(line.expandtabs(4)))
+                formatted_lines.append(
+                    f'<span style="color: {self._colors["info"]}; '
+                    f'font-weight: bold;">{escaped}</span><br>'
+                )
+                changed = True
+                continue
+
             sf_m = smartfuzz_pattern.match(stripped)
             if sf_m:
                 status_code = sf_m.group(1)
