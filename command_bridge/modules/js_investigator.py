@@ -34,6 +34,16 @@ MAX_DEPTH = 2
 MAX_JS_FILES = 200
 MAX_JS_BYTES = 3_000_000
 
+# Memory guards. A Next.js (or any webpack) app references dozens of large
+# minified chunks; concatenating all of them and running the investigation
+# regexes over the result was exhausting memory and the OS was killing the
+# process — the app appeared to "crash a few seconds in". So the investigation
+# corpus is bounded: a slice of each file (the library banners and most sink
+# usages are near the top, and a slice is enough to grep), and a hard ceiling
+# on the total kept in memory at once.
+INVESTIGATE_SLICE_PER_FILE = 600_000      # bytes of each JS file kept to grep
+INVESTIGATE_TOTAL_BUDGET = 12_000_000     # bytes of app JS kept in total
+
 
 class _InvestigatorWorker(QObject):
     progress = pyqtSignal(str)
@@ -113,17 +123,44 @@ class _InvestigatorWorker(QObject):
             detected = {}            # library -> set(versions)
             where = {}               # (library,version) -> example url
             app_js_parts = []
+            app_js_bytes = 0
+            budget_hit = False
             for i, url in enumerate(js_urls, 1):
                 status, ct, body = self._get(url)
                 if not body:
                     continue
-                app_js_parts.append(body)
-                for lib, ver in db.detect(url, body):
-                    detected.setdefault(lib, set()).add(ver)
-                    where.setdefault((lib, ver), url)
+                # Keep only a bounded slice of each file, and stop growing the
+                # corpus once the total budget is reached — detection has
+                # already run on every file; only the grep corpus is capped.
+                if not budget_hit:
+                    slice_ = body[:INVESTIGATE_SLICE_PER_FILE]
+                    if app_js_bytes + len(slice_) > INVESTIGATE_TOTAL_BUDGET:
+                        slice_ = slice_[:max(
+                            0, INVESTIGATE_TOTAL_BUDGET - app_js_bytes)]
+                        budget_hit = True
+                    if slice_:
+                        app_js_parts.append(slice_)
+                        app_js_bytes += len(slice_)
+                try:
+                    # Detect over a bounded slice: library banners and VERSION
+                    # markers sit near the top, and running the detector regexes
+                    # over a multi-MB minified chunk risks pathological
+                    # backtracking.
+                    for lib, ver in db.detect(
+                            url, body[:INVESTIGATE_SLICE_PER_FILE]):
+                        detected.setdefault(lib, set()).add(ver)
+                        where.setdefault((lib, ver), url)
+                except Exception:
+                    # A single unparseable file must never abort the run.
+                    pass
                 if i % 15 == 0 or i == len(js_urls):
                     self.progress.emit(f"    fetched {i}/{len(js_urls)}\n")
+            if budget_hit:
+                self.progress.emit(
+                    "[i] Large app: capped the JavaScript analysed for the "
+                    "usage check to keep memory bounded.\n")
             app_js = "\n".join(app_js_parts)
+            app_js_parts = None      # release the parts before investigating
 
             if self.focus:
                 detected = {k: v for k, v in detected.items()
@@ -132,11 +169,22 @@ class _InvestigatorWorker(QObject):
                     self.progress.emit(
                         f"[i] '{self.focus}' was not detected on this target.\n")
 
+            def _safe_vtuple(v):
+                try:
+                    return db.version_tuple(v)
+                except Exception:
+                    return ()
+
             libraries = []
             for lib in sorted(detected):
-                for ver in sorted(detected[lib], key=db.version_tuple):
-                    libraries.append(self._assess(lib, ver, where.get((lib, ver), ""),
-                                                  app_js))
+                for ver in sorted(detected[lib], key=_safe_vtuple):
+                    try:
+                        libraries.append(self._assess(
+                            lib, ver, where.get((lib, ver), ""), app_js))
+                    except Exception as e:                  # noqa: BLE001
+                        # Never let one library's assessment take down the run.
+                        self.progress.emit(
+                            f"    [!] skipped {lib} {ver}: {e}\n")
             result["libraries"] = libraries
         except Exception as e:                              # noqa: BLE001
             result["error"] = str(e)

@@ -2946,6 +2946,14 @@ class CoffeeBreakMixin:
                     f"rather than a single exploitable flaw — read the "
                     f"evidence and decide whether the configuration meets the "
                     f"standard this engagement is being measured against.")
+            # Prefer the SSL/TLS Analysis's own evidence for certificate (and
+            # other canonical) findings: the real subject/issuer/expiry, the
+            # trust validation error and the presented chain, rather than
+            # testssl's terse "cert_trust_wildcard: trust is via wildcard".
+            canonical_ev = self._cb_canonical_tls_evidence(key)
+            if canonical_ev:
+                evidence = (canonical_ev
+                            + "\n\nAs reported by the scanner:\n" + evidence)
             finding = self._cb_issue(key, host, evidence, stage["key"],
                                      severity=bucket["severity"],
                                      detail=detail, title=title,
@@ -3302,16 +3310,21 @@ class CoffeeBreakMixin:
     #: suites a finding for it must list. Driven by the PROPERTIES of
     #: the suites the host actually negotiated, parsed from their names
     #: — not by searching testssl's prose.
+    #: Lucky13 (CBC) is last on purpose: a CBC suite that is ALSO a genuinely
+    #: weak suite (3DES/Sweet32, RC4, NULL/EXPORT/anon/small-key) is reported
+    #: under that stronger finding, and Lucky13 then claims only the
+    #: otherwise-sound AES-CBC suites. A suite is never listed under two
+    #: findings — see the `claimed` set in _cb_tls_cipher_findings.
     _CIPHER_ISSUES = (
         ("sweet32", (cipher_properties.TRIPLE_DES, cipher_properties.DES),
          "64-bit block cipher suites"),
-        ("lucky13", (cipher_properties.CBC_MODE,),
-         "CBC-mode cipher suites"),
         ("rc4", (cipher_properties.RC4,), "RC4 cipher suites"),
         ("weak_cipher", (cipher_properties.NULL_CIPHER,
                          cipher_properties.EXPORT_GRADE,
                          cipher_properties.ANONYMOUS,
                          cipher_properties.SMALL_KEY), "weak cipher suites"),
+        ("lucky13", (cipher_properties.CBC_MODE,),
+         "CBC-mode cipher suites"),
     )
 
     def _cb_tls_protocol_findings(self, stage, data, host, where):
@@ -3417,16 +3430,22 @@ class CoffeeBreakMixin:
 
         already = {f.key for f in self._cb_findings if f.key}
 
+        # A suite is reported under ONE finding only. _CIPHER_ISSUES is
+        # ordered worst-first (Sweet32/RC4/weak before Lucky13), so a weak
+        # CBC suite is claimed by the stronger finding and Lucky13 is left
+        # with the otherwise-sound AES-CBC suites — no suite listed twice.
+        claimed = set()
         for key, weaknesses, label in self._CIPHER_ISSUES:
             if key in already:
                 continue
             affected = []
             for weakness in weaknesses:
                 for suite in cipher_properties.with_weakness(suites, weakness):
-                    if suite not in affected:
+                    if suite not in affected and suite.name not in claimed:
                         affected.append(suite)
             if not affected:
                 continue
+            claimed.update(s.name for s in affected)
             listing = cipher_properties.listing(affected)
             explanation = explanations.explain(key, suites=affected,
                                                host=where)
@@ -3503,6 +3522,47 @@ class CoffeeBreakMixin:
         if not suites:
             return None
         return explanations.explain(key, suites=suites, host=where)
+
+    #: Coffee Break's TLS finding key → the canonical report_findings key the
+    #: SSL/TLS Analysis emits. When a structured scan is available its evidence
+    #: (actual cert subject/issuer/expiry, the validation error, the chain) is
+    #: far better copy-paste proof than testssl's one-line record, so it is
+    #: used in preference.
+    _CANONICAL_TLS_KEY = {
+        "cert_expired": "cert_expired",
+        "cert_expiring": "expires_soon",
+        "cert_untrusted": "untrusted",
+        "cert_weak_signature": "weak_hash",
+        "cert_weak_key": "weak_rsa_key",
+        "wildcard_certificate": "wildcard",
+        "lucky13": "lucky13",
+        "rc4": "rc4",
+        "weak_cipher": "weak_ciphers",
+        "freak": "freak",
+        "drown": "drown",
+        "poodle": "poodle",
+        "heartbleed": "heartbleed",
+        "renegotiation": "renegotiation",
+    }
+
+    def _cb_canonical_tls_evidence(self, key):
+        """The SSL/TLS Analysis's own copy-paste evidence for this finding, or "".
+
+        Pulled from the report_findings block the scan writes, which carries
+        the real observed values (certificate subject/issuer/expiry, the trust
+        validation error, the presented chain, the matching suites) — the
+        evidence a report needs, not testssl's terse record line.
+        """
+        canon = self._CANONICAL_TLS_KEY.get(key)
+        if not canon:
+            return ""
+        data = self._cb_tls_structured()
+        for finding in (data.get("report_findings") or []):
+            if finding.get("key") == canon:
+                parts = [p for p in (finding.get("name"),
+                                     finding.get("evidence")) if p]
+                return "\n".join(parts)
+        return ""
 
     def _cb_tls_evidence(self, key):
         """Structured evidence for one TLS finding, or "".

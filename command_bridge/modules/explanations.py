@@ -169,9 +169,25 @@ def weak_ciphers(suites, host="", **_):
     if not grouping.by_weakness:
         return None
     where = f" on {host}" if host else ""
-    severe = [w for w in grouping.by_weakness if w in ciphers.SEVERE]
 
-    headline = (f"{len(grouping.problematic)} of the {len(suites)} cipher "
+    # This finding is "SSL Weak Cipher Suites Supported" — the genuinely weak
+    # suites (NULL / EXPORT / anonymous / RC4 / DES / MD5 / small key). CBC
+    # mode and a lack of forward secrecy each have their OWN finding (Lucky13
+    # and TLS/SSL Static Key Ciphers), so they are excluded here. Without this
+    # the explanation re-listed every CBC suite under "BEAST, Lucky 13",
+    # duplicating the Lucky13 finding word for word.
+    _OWN_FINDING = {ciphers.CBC_MODE, ciphers.STATIC_RSA,
+                    ciphers.NO_FORWARD_SECRECY}
+    in_scope = {w: m for w, m in grouping.by_weakness.items()
+                if w not in _OWN_FINDING}
+    if not in_scope:
+        return None
+    scoped_suites = sorted(
+        {s.name: s for m in in_scope.values() for s in m}.values(),
+        key=lambda s: s.name)
+    severe = [w for w in in_scope if w in ciphers.SEVERE]
+
+    headline = (f"{len(scoped_suites)} of the {len(suites)} cipher "
                 f"suite(s) offered{where} have a property worth acting on; "
                 f"the rest do not and are listed separately.")
     if severe:
@@ -179,10 +195,10 @@ def weak_ciphers(suites, host="", **_):
                      "a modernisation argument.")
 
     evidence = ["Problematic suites identified:"]
-    order = sorted(grouping.by_weakness,
+    order = sorted(in_scope,
                    key=lambda w: (w not in ciphers.SEVERE, w))
     for weakness in order:
-        matched = grouping.by_weakness[weakness]
+        matched = in_scope[weakness]
         evidence.append(f"\n  {ciphers.REASONS.get(weakness, weakness)}")
         evidence.append(ciphers.listing(matched, indent="    "))
     if grouping.acceptable:

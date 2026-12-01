@@ -89,31 +89,24 @@ CATEGORIES = (
         stages=frozenset({"testssl", "tls"}),
         order=10,
     ),
-    Category(
-        key="csp",
-        title="Content-Security-Policy",
-        keys=frozenset({
-            "csp_missing", "csp_unsafe_script", "csp_clickjacking",
-            "csp_form_hijack", "csp_report_only", "csp_wildcard_source",
-            "csp_missing_object_base", "cross_site_framing",
-        }),
-        prefixes=("csp_",),
-        # A single CSP finding is not a CSP group; it is one of the
-        # header findings, which is where a reader looks for it.
-        fallback="headers",
-        order=20,
-    ),
+    # CSP and Cross-Site Framing are header controls, so they live here with
+    # the other response-header findings rather than in a group of their own —
+    # a reader (and the report) looks for all of them under the one heading.
     Category(
         key="headers",
-        title="HTTP Security Headers",
+        title="Missing HTTP Security Headers",
         keys=frozenset({
             "nosniff_missing", "referrer_policy", "permissions_policy",
             "xpcdp_missing", "coop_missing", "xfo_missing",
             "xss_protection_deprecated", "security_header_observation",
             "cookie_no_httponly", "cookie_no_secure", "cookie_no_samesite",
             "cors_arbitrary_origin", "cors_credentials_wildcard",
+            # Content-Security-Policy family + framing, folded in.
+            "csp_missing", "csp_unsafe_script", "csp_clickjacking",
+            "csp_form_hijack", "csp_report_only", "csp_wildcard_source",
+            "csp_missing_object_base", "cross_site_framing",
         }),
-        prefixes=("cookie_", "cors_"),
+        prefixes=("cookie_", "cors_", "csp_"),
         order=30,
     ),
     Category(

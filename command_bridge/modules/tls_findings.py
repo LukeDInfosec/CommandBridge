@@ -32,7 +32,7 @@ CATALOG = {
                         "(FREAK)", HIGH),
     "anon_ciphers":    ("SSL Anonymous Cipher Suites Supported", HIGH),
     "rc4":             ("TLS/SSL Server Supports RC4 Cipher Algorithms", MEDIUM),
-    "lucky13":         ("Lucky13", MEDIUM),
+    "lucky13":         ("Lucky13", LOW),
     "weak_ciphers":    ("SSL Weak Cipher Suites Supported", MEDIUM),
     "static_key":      ("TLS/SSL Static Key Ciphers", LOW),
     "renegotiation":   ("SSL/TLS Renegotiation Handshakes MiTM Plaintext Data "
@@ -86,6 +86,46 @@ def _weak_cipher(name, bits):
 
 def _evidence(suites):
     return "\n".join(f"    {s}" for s in sorted(suites))
+
+
+def _cert_header(cert):
+    """The observed certificate facts, as copy-paste report evidence."""
+    lines = []
+    where = cert.get("host")
+    if where:
+        port = cert.get("port")
+        lines.append(f"    Host:    {where}" + (f":{port}" if port else ""))
+    if cert.get("subject"):
+        lines.append(f"    Subject: {cert['subject']}")
+    if cert.get("issuer"):
+        lines.append(f"    Issuer:  {cert['issuer']}")
+    if cert.get("not_after"):
+        lines.append(f"    Expires: {cert['not_after']}")
+    if cert.get("sig_hash"):
+        lines.append(f"    Signature hash: {cert['sig_hash']}")
+    kt, ksz = cert.get("key_type"), cert.get("key_size")
+    if kt and ksz:
+        lines.append(f"    Key:     {kt} {ksz}-bit")
+    return "\n".join(lines)
+
+
+def _trust_line(cert):
+    """The exact trust-validation error from the CA stores, if captured."""
+    err = cert.get("trust_error")
+    return f"\n    Validation error: {err}" if err else ""
+
+
+def _chain_block(cert):
+    """The certificate chain the server actually presented, subject by subject."""
+    subjects = cert.get("chain_subjects") or []
+    if not subjects:
+        return ""
+    out = [f"\n    Chain presented by the server ({len(subjects)} cert(s)):"]
+    for i, s in enumerate(subjects):
+        role = "leaf" if i == 0 else ("root" if i == len(subjects) - 1
+                                      else "intermediate")
+        out.append(f"      [{i}] ({role}) {s}")
+    return "\n".join(out)
 
 
 # ── detection ────────────────────────────────────────────────────────────────
@@ -149,12 +189,16 @@ def detect(accepted, ciphers, cert=None, extras=None):
     if rc4:
         add("rc4", "RC4 cipher suites are supported (biased keystream, "
                    "CVE-2013-2566 / Bar-Mitzvah):\n" + _evidence(rc4))
-    cbc = [n for n in names if _is_cbc(n)]
+    # Lucky13 is about otherwise-sound AES-CBC suites. A suite that is ALSO
+    # genuinely weak (RC4 / DES / 3DES / NULL / EXPORT / anon / <128-bit)
+    # belongs to the weak-cipher finding instead, so it is never counted
+    # under both. This keeps the two findings from listing the same suite.
+    weak = [n for n in names if _weak_cipher(n, ciphers.get(n, 0))]
+    cbc = [n for n in names if _is_cbc(n) and n not in set(weak)]
     if cbc:
         add("lucky13", "CBC-mode cipher suites are supported and are subject "
                        "to the Lucky-13 timing attack (CVE-2013-0169):\n"
                        + _evidence(cbc))
-    weak = [n for n in names if _weak_cipher(n, ciphers.get(n, 0))]
     if weak:
         add("weak_ciphers", "Weak cipher suites (RC4 / DES / 3DES / NULL / "
                             "EXPORT / MD5 / <128-bit) are supported:\n"
@@ -178,37 +222,50 @@ def detect(accepted, ciphers, cert=None, extras=None):
 
     # ── certificate findings ─────────────────────────────────────────────────
     if cert:
+        # Shared, copy-paste cert header so every certificate finding carries
+        # the actual observed values (host, subject, issuer, expiry) rather
+        # than a generic sentence.
+        hdr = _cert_header(cert)
         days = cert.get("days_left")
         if cert.get("expired") or (days is not None and days < 0):
-            add("cert_expired", f"The certificate has expired"
-                + (f" ({abs(days)} days ago)." if days is not None else "."))
+            when = f" {abs(days)} days ago" if days is not None else ""
+            add("cert_expired",
+                f"The certificate has expired{when}.\n{hdr}")
         elif days is not None and 0 <= days < 30:
-            add("expires_soon", f"The certificate expires in {days} days.")
+            add("expires_soon",
+                f"The certificate expires in {days} days.\n{hdr}")
         if cert.get("validity_days") and cert["validity_days"] > 398:
-            add("long_expiry", f"The certificate's validity period is "
-                               f"{cert['validity_days']} days (> 398), exceeding "
-                               f"the CA/Browser Forum maximum.")
+            add("long_expiry",
+                f"The certificate's validity period is {cert['validity_days']} "
+                f"days (> 398), exceeding the CA/Browser Forum maximum.\n{hdr}")
         if cert.get("self_signed"):
-            add("self_signed", "The certificate is self-signed and is not "
-                               "trusted by browsers or operating systems.")
+            add("self_signed",
+                "The certificate is self-signed (subject == issuer) and is "
+                "not trusted by browsers or operating systems.\n" + hdr
+                + _trust_line(cert))
         elif cert.get("chain_trusted") is False:
-            add("untrusted", "The certificate chain could not be validated "
-                             "against the trusted CA stores.")
+            add("untrusted",
+                "The certificate chain could not be validated against the "
+                "trusted CA stores.\n" + hdr + _trust_line(cert)
+                + _chain_block(cert))
         if cert.get("incomplete_chain"):
-            add("incomplete_chain", "The server did not present the "
-                                    "intermediate certificate(s) needed to "
-                                    "build a complete chain to a trusted root.")
+            add("incomplete_chain",
+                "The server did not present the intermediate certificate(s) "
+                "needed to build a complete chain to a trusted root.\n"
+                + hdr + _chain_block(cert))
         ks = cert.get("key_size")
         if cert.get("key_type", "").upper().find("RSA") >= 0 and ks and ks < 2048:
-            add("weak_rsa_key", f"The certificate uses a {ks}-bit RSA key "
-                                f"(< 2048 bits).")
+            add("weak_rsa_key",
+                f"The certificate uses a {ks}-bit RSA key (< 2048 bits).\n{hdr}")
         sig = (cert.get("sig_hash") or "").lower()
         if sig and any(w in sig for w in ("md5", "md2", "sha1")):
-            add("weak_hash", f"The certificate is signed with a weak hashing "
-                             f"algorithm ({cert.get('sig_hash')}).")
+            add("weak_hash",
+                f"The certificate is signed with a weak hashing algorithm "
+                f"({cert.get('sig_hash')}).\n{hdr}")
         if cert.get("wildcard"):
-            add("wildcard", "A wildcard certificate (*.domain) is in use; a key "
-                            "compromise affects every covered subdomain.")
+            add("wildcard",
+                "A wildcard certificate (*.domain) is in use; a key compromise "
+                "affects every covered subdomain.\n" + hdr)
 
     out.sort(key=lambda f: (_RANK.get(f["severity"], 9), f["name"]))
     return out

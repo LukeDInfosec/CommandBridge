@@ -554,7 +554,38 @@ def main():
                     # fewer certs than the full path (missing intermediates).
                     incomplete = (trusted is not None
                                   and len(chain) < len(trusted))
+                    # The concrete trust-validation error from the CA stores,
+                    # so the report carries the actual reason, not a generic
+                    # sentence. e.g. "Mozilla: unable to get local issuer
+                    # certificate" or "self signed certificate".
+                    trust_error = ""
+                    try:
+                        for pvr in deploy.path_validation_results:
+                            err = (getattr(pvr, "openssl_error_string", None)
+                                   or getattr(pvr, "validation_error", None))
+                            if err:
+                                store = getattr(
+                                    getattr(pvr, "trust_store", None),
+                                    "name", "")
+                                trust_error = (f"{store}: {err}" if store
+                                               else str(err))
+                                break
+                    except Exception:
+                        pass
+                    # The chain exactly as the server presented it — the
+                    # subjects a tester pastes as proof.
+                    chain_subjects = []
+                    try:
+                        chain_subjects = [c.subject.rfc4514_string()
+                                          for c in chain]
+                    except Exception:
+                        pass
                     cert_data.update({
+                        "host": host,
+                        "port": port,
+                        "subject": subject,
+                        "issuer": issuer,
+                        "not_after": not_after.strftime("%Y-%m-%d %H:%M UTC"),
                         "expired": days_left < 0,
                         "days_left": days_left,
                         "key_type": locals().get("key_type", ""),
@@ -562,6 +593,9 @@ def main():
                         "self_signed": self_signed,
                         "chain_trusted": trusted is not None,
                         "incomplete_chain": incomplete,
+                        "chain_length": len(chain),
+                        "chain_subjects": chain_subjects,
+                        "trust_error": trust_error,
                         "sig_hash": sig_hash,
                         "wildcard": wildcard,
                         "validity_days": validity_days,

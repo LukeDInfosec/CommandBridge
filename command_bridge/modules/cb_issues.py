@@ -159,7 +159,7 @@ ISSUES = {
         "CWE-522"),
     # ── TLS: the named attacks ───────────────────────────────────────────
     "lucky13": _issue(
-        "MEDIUM", "Lucky13",
+        "LOW", "Lucky13",
         "The server negotiates CBC-mode cipher suites. The way TLS composes "
         "MAC-then-encrypt with CBC padding leaks, through the time taken to "
         "reject a record, whether the padding was well formed. Given enough "
@@ -1279,6 +1279,19 @@ _NOT_VULNERABLE = re.compile(
     r"not vulnerable|no (?:CBC|RC4|weak|export)|not offered|"
     r"not supported|isn't vulnerable|downgrade attack protection", re.I)
 
+#: A testssl cert_trust / chain_of_trust record only reports a PROBLEM when
+#: the text says the trust check FAILED. Passing results — "passed.",
+#: "Ok via SAN and CN", "trust is via wildcard" (the hostname matched a
+#: wildcard SAN and trust succeeded) — share the same id and must not be
+#: read as "SSL Certificate Cannot Be Trusted". A "NOT ok" is the failure.
+_CERT_TRUST_FAIL = re.compile(
+    r"not ok|not trusted|self[\s-]?signed|untrusted|unable to|cannot|"
+    r"can't|expired|not yet valid|revoked|mismatch|wrong host|"
+    r"general (?:failure|error)|verification fail|bad|invalid", re.I)
+_CERT_TRUST_PASS = re.compile(
+    r"\bpassed\b|\bok\b|\bok via\b|trust is via|is trusted|chain of trust ok",
+    re.I)
+
 
 #: Where the id alone would give the wrong headline. testssl reports both
 #: "expired" and "expires < 30 days" under cert_expirationStatus, and calling
@@ -1311,6 +1324,12 @@ def for_testssl(record):
         # console fallback reconstructs an id from the printed label, which
         # is capitalised however the section header was.
         if re.search(pattern, identifier, re.I):
+            # A trust-chain record is a finding ONLY when the check failed.
+            # "trust is via wildcard" / "Ok via SAN" are passes that share
+            # the cert_trust id and were being reported as untrusted.
+            if key == "cert_untrusted" and not _CERT_TRUST_FAIL.search(finding) \
+                    and (_CERT_TRUST_PASS.search(finding) or not finding.strip()):
+                return None, None
             for candidate, text_pattern, refined in _TESTSSL_REFINE:
                 if key == candidate and text_pattern.search(finding) \
                         and "expired" not in finding.lower():
@@ -1318,6 +1337,10 @@ def for_testssl(record):
             return key, ISSUES[key]
     for pattern, key in _TESTSSL_TEXT:
         if re.search(pattern, finding, re.I):
+            # Same guard on the text path: the bare word "trust" in a
+            # passing phrase must not raise "cannot be trusted".
+            if key == "cert_untrusted" and not _CERT_TRUST_FAIL.search(finding):
+                continue
             return key, ISSUES[key]
     return "tls_generic", ISSUES["tls_generic"]
 
@@ -1921,8 +1944,9 @@ TESTSSL_INFORMATIONAL = re.compile(
 #: The few testssl records that are informational by id but worth a named
 #: entry of their own rather than silence.
 TESTSSL_NAMED_INFO = (
-    (re.compile(r"^FS_TLS12_sig_algs|signature algorithm", re.I),
-     "tls_weak_signature_alg", re.compile(r"\bSHA1\b|\+SHA1\b", re.I)),
+    # NOTE: "Weak signature algorithms offered for TLS 1.2"
+    # (tls_weak_signature_alg) is deliberately NOT reported — it is not one of
+    # the report's finding titles, so it is dropped rather than raised.
     (re.compile(r"^DNS_CAArecord", re.I), "caa_missing",
      re.compile(r"^\s*$|no CAA|none", re.I)),
 )
