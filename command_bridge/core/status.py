@@ -196,8 +196,8 @@ class StatusMixin:
 
         Preference order, best first:
 
-        1. the label of the button that started it — "Retrieve & Analyse JS
-           Files" says far more than "wget", and for a piped command like the
+        1. the label of the button that started it — "JS Recon & Analysis"
+           says far more than "python3", and for a piped command like the
            crt.sh lookup the first binary ("curl") is actively misleading;
         2. a friendly name for a bundled script, so a tool check reports as
            "Tool Status Check" rather than "install_tools.sh";
