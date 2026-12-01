@@ -7,6 +7,9 @@ templates and per-engagement output directories.
 
 ---
 
+<img width="1197" height="1007" alt="image" src="https://github.com/user-attachments/assets/5f923c9f-c488-45a0-991c-2bca37b87ca2" />
+
+
 ## Coffee Break
 
 One button at the top of the Web Application page runs every active check in
