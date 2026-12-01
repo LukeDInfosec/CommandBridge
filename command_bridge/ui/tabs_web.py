@@ -76,32 +76,12 @@ class WebTabMixin:
         jwt_btn.clicked.connect(self.jwt_decode_prompt)
         scraping_layout.addWidget(jwt_btn, 0, 1)
         
-        # Retrieve & Analyse JS Files — one button, two stages. The wget
-        # command stays editable (depth, host span, file types); the static
-        # analysis runs automatically over whatever it pulled down.
-        js_btn = self.create_editable_button(
-            "Retrieve & Analyse JS Files",
-            "web_retrieve_js",
-            "wget -r -l 1 -H -t 1 -nd -N -np -A.js -erobots=off {TARGET} -P {SAFE_TARGET}_js_files",
-        )
-        js_btn.setToolTip(
-            "Downloads the site's JavaScript into <target>_js_files/ and then\n"
-            "statically analyses it for hardcoded secrets, credentials, API\n"
-            "keys, internal endpoints, source maps, DOM-XSS sinks and cloud\n"
-            "storage references.\n\n"
-            "Right-click to edit the download command (crawl depth, host span,\n"
-            "file types). Findings are written to js_analysis_results.txt."
-        )
-        scraping_layout.addWidget(js_btn, 1, 0)
-        
         # Search for known vulnerabilities in discovered JavaScript libraries.
-        # Placed to the right of Retrieve JS Files so all buttons align in a
-        # neat 2x2 grid and share the same column widths.
         js_issue_btn = QPushButton("Search JavaScript Library Issues")
         js_issue_btn.setObjectName("secondaryButton")
         js_issue_btn.setMinimumHeight(40)
         js_issue_btn.clicked.connect(self.search_js_library_issues)
-        scraping_layout.addWidget(js_issue_btn, 1, 1)
+        scraping_layout.addWidget(js_issue_btn, 1, 0)
 
         # CMS scanning (Drupal / WordPress) – lightweight buttons in the
         # Web Scraping section for quick platform checks.
@@ -173,7 +153,7 @@ class WebTabMixin:
             "Detailed findings are written to js_analysis_results.txt."
         )
         js_analysis_btn.clicked.connect(self.run_js_analysis)
-        scraping_layout.addWidget(js_analysis_btn, 3, 1)
+        scraping_layout.addWidget(js_analysis_btn, 1, 1)
 
         # Wildcard SSL Cert — red if the target uses a wildcard cert, green if not.
         wildcard_btn = QPushButton("Wildcard SSL Cert")
@@ -185,7 +165,7 @@ class WebTabMixin:
             "Highlighted red if a wildcard is in use, green if not."
         )
         wildcard_btn.clicked.connect(self.check_wildcard_cert)
-        scraping_layout.addWidget(wildcard_btn, 4, 0)
+        scraping_layout.addWidget(wildcard_btn, 3, 1)
 
         # HTTP -> HTTPS Redirect — GET the http:// form of the target without
         # following redirects and report whether a 301 upgrade to https is in
@@ -202,10 +182,59 @@ class WebTabMixin:
             "upgrade the scheme, or no redirect at all are each flagged."
         )
         http_redirect_btn.clicked.connect(self.check_http_https_redirect)
-        scraping_layout.addWidget(http_redirect_btn, 4, 1)
+        scraping_layout.addWidget(http_redirect_btn, 4, 0)
 
         scraping_card.layout().addLayout(scraping_layout)
         layout.addWidget(scraping_card)
+
+        # JS Investigator — crawl in scope, fingerprint JS libraries, load
+        # their CVEs (bundled + live OSV) and check whether the vulnerable
+        # usage is actually present in the app's own JavaScript.
+        from PyQt6.QtWidgets import QComboBox as _QCombo, QCompleter
+        from command_bridge.modules import js_vuln_db as _jsdb
+        jsinv_card = self.create_card("🔬 JS Investigator")
+        self._init_collapsible_groupbox(jsinv_card, "web_jsinv_card")
+        jsinv_layout = QVBoxLayout()
+        jsinv_layout.setSpacing(10)
+
+        jsinv_desc = QLabel(
+            "Spiders the target in scope, fingerprints the JavaScript "
+            "libraries it uses, pulls their CVEs (bundled + live OSV.dev), and "
+            "— for known patterns — checks whether the vulnerable code is "
+            "actually called in the app, so you don't chase CVEs that can't "
+            "apply. Leave the library as 'All libraries' or focus on one.")
+        jsinv_desc.setObjectName("autoDesc")
+        jsinv_desc.setWordWrap(True)
+        jsinv_layout.addWidget(jsinv_desc)
+
+        jsinv_row = QHBoxLayout()
+        lib_label = QLabel("Library:")
+        lib_label.setObjectName("fieldLabel")
+        jsinv_row.addWidget(lib_label)
+
+        self.jsinv_combo = _QCombo()
+        self.jsinv_combo.setEditable(True)
+        self.jsinv_combo.setMinimumHeight(38)
+        self.jsinv_combo.addItem("All libraries")
+        for _name in _jsdb.library_names():
+            self.jsinv_combo.addItem(_name)
+        _completer = QCompleter([self.jsinv_combo.itemText(i)
+                                 for i in range(self.jsinv_combo.count())])
+        _completer.setCaseSensitivity(QtCore.Qt.CaseSensitivity.CaseInsensitive)
+        _completer.setFilterMode(QtCore.Qt.MatchFlag.MatchContains)
+        self.jsinv_combo.setCompleter(_completer)
+        jsinv_row.addWidget(self.jsinv_combo, 1)
+
+        jsinv_btn = QPushButton("🔬  Investigate")
+        jsinv_btn.setObjectName("primaryButton")
+        jsinv_btn.setMinimumHeight(38)
+        jsinv_btn.setCursor(QtGui.QCursor(QtCore.Qt.CursorShape.PointingHandCursor))
+        jsinv_btn.clicked.connect(self._run_js_investigator_from_ui)
+        jsinv_row.addWidget(jsinv_btn)
+        jsinv_layout.addLayout(jsinv_row)
+
+        jsinv_card.layout().addLayout(jsinv_layout)
+        layout.addWidget(jsinv_card)
 
         # Network Scanning Card (collapsible)
         net_card = self.create_card("🔌 Network Scanning")

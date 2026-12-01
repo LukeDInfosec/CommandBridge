@@ -49,6 +49,7 @@ from command_bridge.modules.externals import ExternalsMixin
 from command_bridge.modules.externals_reporting import ExternalsReportingMixin
 from command_bridge.modules.network_scan import NetworkScanMixin
 from command_bridge.modules.js_analysis import JsAnalysisMixin
+from command_bridge.modules.js_investigator import JsInvestigatorMixin
 from command_bridge.modules.coffee_break import CoffeeBreakMixin
 from command_bridge.modules.file_upload_lab import FileUploadLabMixin
 from command_bridge.modules.graphql_tools import GraphqlToolsMixin
@@ -88,6 +89,7 @@ class CommandBridgeV5(
     ExternalsReportingMixin,
     NetworkScanMixin,
     JsAnalysisMixin,
+    JsInvestigatorMixin,
     CoffeeBreakMixin,
     FileUploadLabMixin,
     GraphqlToolsMixin,

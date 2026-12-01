@@ -229,10 +229,6 @@ class CardsMixin:
             btn.clicked.connect(
                 lambda checked, b=btn, bid=button_id, def_cmd=default_cmd: self._on_fuzzing_button_clicked(b, bid, def_cmd)
             )
-        elif button_id == "web_retrieve_js":
-            # Two-stage button: run the (editable) wget command, then analyse
-            # the JavaScript it pulled down. See run_retrieve_and_analyse_js().
-            btn.clicked.connect(lambda checked: self.run_retrieve_and_analyse_js())
         elif button_id == "web_wpscan_full":
             # WordPress Scan (WPScan) – left-click runs the currently selected
             # profile, right-click opens a dedicated menu with quick profiles

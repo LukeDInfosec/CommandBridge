@@ -213,7 +213,13 @@ class TargetTabMixin:
             "request to a third party (NVD only) and carries no target "
             "information. NVD's free tier is rate-limited, so it takes a few "
             "minutes; set CB_NVD_API_KEY to an NVD API key to speed it up.")
-        self.cves_btn.clicked.connect(self.run_update_cves)
+        self.cves_btn.clicked.connect(lambda: self.run_update_cves("auto"))
+        # Right-click → force a full rebuild from scratch (the safety valve if
+        # a delta chain ever drifts). Left-click is the quick delta/auto path.
+        self.cves_btn.setContextMenuPolicy(
+            QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.cves_btn.customContextMenuRequested.connect(
+            self._cves_context_menu)
         tools_btn_row.addWidget(self.cves_btn)
 
         tools_layout.addLayout(tools_btn_row)
@@ -668,8 +674,13 @@ class TargetTabMixin:
         self.cves_age.setText(
             f"{count} CVEs cached, last updated {when}.{stale}")
 
-    def run_update_cves(self):
-        """Fetch CVE data from NVD on a worker thread (minutes, rate-limited)."""
+    def run_update_cves(self, mode="auto"):
+        """Fetch CVE data from NVD on a worker thread.
+
+        mode="auto" does a quick delta when a cache already exists (only CVEs
+        changed at NVD since the last run, merged in — nothing removed), or a
+        full build the first time. Right-click offers a full rebuild.
+        """
         from PyQt6.QtCore import QThread, QObject, pyqtSignal
         from command_bridge.modules import cve_catalog
 
@@ -680,8 +691,7 @@ class TargetTabMixin:
         self.goto_tab("console")
         self.console.append_ansi(
             "\n[i] Updating CVE data. This contacts the NVD API only and "
-            "sends no target information. On NVD's free tier it takes a few "
-            "minutes.\n")
+            "sends no target information.\n")
         self.cves_btn.setEnabled(False)
 
         class _Worker(QObject):
@@ -691,7 +701,7 @@ class TargetTabMixin:
             def run(self):
                 try:
                     summary = cve_catalog.refresh(
-                        report=lambda text: self.line.emit(text))
+                        report=lambda text: self.line.emit(text), mode=mode)
                     self.done.emit(summary, "")
                 except Exception as exc:                # noqa: BLE001
                     self.done.emit(None, f"{type(exc).__name__}: {exc}")
@@ -704,6 +714,21 @@ class TargetTabMixin:
             lambda text: self.console.append_ansi(text + "\n"))
         self._cves_worker.done.connect(self._on_cves_done)
         self._cves_thread.start()
+
+    def _cves_context_menu(self, pos):
+        from PyQt6.QtWidgets import QMenu
+        menu = QMenu(self)
+        try:
+            self.apply_theme_to_menu(menu)
+        except Exception:
+            pass
+        act_delta = menu.addAction("⚡ Update now (quick delta)")
+        act_full = menu.addAction("🔄 Force full rebuild (slow, from scratch)")
+        chosen = menu.exec(self.cves_btn.mapToGlobal(pos))
+        if chosen == act_delta:
+            self.run_update_cves("auto")
+        elif chosen == act_full:
+            self.run_update_cves("full")
 
     def _on_cves_done(self, summary, error):
         try:
@@ -723,8 +748,10 @@ class TargetTabMixin:
             self._refresh_cve_age()
             return
         self.console.append_ansi(
-            f"[+] CVE data updated: {summary['cves']} CVEs across "
-            f"{summary['products']} products.\n")
+            f"[+] CVE data updated ({summary.get('mode', 'full')}): "
+            f"{summary.get('added', 0)} new, {summary.get('updated', 0)} "
+            f"changed — {summary['cves']} CVEs now cached across "
+            f"{summary['products']} products (nothing removed).\n")
         if summary.get("failed"):
             self.console.append_ansi(
                 f"    {len(summary['failed'])} product(s) could not be "
