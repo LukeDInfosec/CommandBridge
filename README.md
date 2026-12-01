@@ -1,4 +1,4 @@
-# Command Bridge v5
+# Command Bridge v6
 
 A PyQt6 control surface for pentest tooling: one window that drives nmap,
 rustscan, ffuf, sqlmap, nuclei, the gau/gf/uro/Gxss/kxss XSS chain and about
