@@ -166,6 +166,11 @@ class SmartFuzz:
         self.auth_header     = auth_header
         self.discovered_paths: list[str] = []
         self.scanned_with:    set[str]   = set()
+        #: Every URL that answered 401 across all phases, written to 401.txt
+        #: at the end so the GUI can offer a bypass pass over them.
+        self.found_401:       list[str]  = []
+        #: Temp cleaned wordlists to delete when the scan ends.
+        self._temp_wordlists: list[str]  = []
 
     # ── Banner / config ───────────────────────────────────────────────────────
 
@@ -173,12 +178,13 @@ class SmartFuzz:
         print(f"""
 {C.CYAN}{C.BOLD}
   ███████╗███╗   ███╗ █████╗ ██████╗ ████████╗███████╗██╗   ██╗███████╗███████╗
-  ██╔════╝████╗ ████║██╔══██╗██╔══██╗╚══██╔══╝██╔════╝██║   ██║╚════██║╚════██║
-  ███████╗██╔████╔██║███████║██████╔╝   ██║   █████╗  ██║   ██║    ██╔╝    ██╔╝
-  ╚════██║██║╚██╔╝██║██╔══██║██╔══██╗   ██║   ██╔══╝  ██║   ██║   ██╔╝    ██╔╝
-  ███████║██║ ╚═╝ ██║██║  ██║██║  ██║   ██║   ██║     ╚██████╔╝   ██║     ██║
-  ╚══════╝╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝   ╚═╝      ╚═════╝    ╚═╝     ╚═╝
-{C.END}{C.GREEN}  Intelligent Adaptive Web Fuzzer — auto-detects stack, auto-switches wordlist{C.END}
+  ██╔════╝████╗ ████║██╔══██╗██╔══██╗╚══██╔══╝██╔════╝██║   ██║╚══███╔╝╚══███╔╝
+  ███████╗██╔████╔██║███████║██████╔╝   ██║   █████╗  ██║   ██║  ███╔╝   ███╔╝
+  ╚════██║██║╚██╔╝██║██╔══██║██╔══██╗   ██║   ██╔══╝  ██║   ██║ ███╔╝   ███╔╝
+  ███████║██║ ╚═╝ ██║██║  ██║██║  ██║   ██║   ██║     ╚██████╔╝███████╗███████╗
+  ╚══════╝╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝   ╚═╝   ╚═╝      ╚═════╝ ╚══════╝╚══════╝
+{C.END}{C.CYAN}  By Luke Dawson{C.END}
+{C.GREEN}  Intelligent Adaptive Web Fuzzer — auto-detects stack, auto-switches wordlist{C.END}
 {C.BLUE}  ════════════════════════════════════════════════════════════════════════════{C.END}
 """)
 
@@ -261,14 +267,24 @@ class SmartFuzz:
             print(f"{C.RED}[!] Wordlist not found: {wordlist}{C.END}")
             return [], None
 
+        # ffuf fuzzes every line of the wordlist verbatim, including the '#'
+        # comment and blank lines the bundled lists use for documentation. A
+        # commented line like "# the back office" becomes a request to
+        # "/# the back office", where everything after '#' is a URL fragment
+        # the server never sees — so it answers for "/" and ffuf records a
+        # bogus 200 against an un-clickable URL. Strip comments/blanks first,
+        # keeping real entries such as "umbraco/#/login" (the '#' is not the
+        # first character, so it is a genuine SPA route, not a comment).
+        scan_wordlist = self._clean_wordlist(wordlist)
+
         print(f"\n{C.YELLOW}{C.BOLD}[*] {description}{C.END}")
-        print(f"{C.CYAN}[*] Wordlist : {Path(wordlist).name}  ({self._wl_size(wordlist)} entries){C.END}")
+        print(f"{C.CYAN}[*] Wordlist : {Path(wordlist).name}  ({self._wl_size(scan_wordlist)} entries){C.END}")
         print(f"{C.CYAN}[*] Target   : {self.target}/FUZZ{C.END}\n")
 
         cmd_parts = [
             'ffuf',
             '-u',       f'{self.target}/FUZZ',
-            '-w',       wordlist,
+            '-w',       scan_wordlist,
             '-t',       str(self.threads),
             '-timeout', str(self.timeout),
             '-mc',      '200,201,204,301,302,307,308,401,403',
@@ -345,6 +361,8 @@ class SmartFuzz:
                 hits += 1
 
                 full_url = f"{self.target}{path}"
+                if status == '401' and full_url not in self.found_401:
+                    self.found_401.append(full_url)
                 if status == '200':
                     print(f"  {C.GREEN}[{status}]{C.END}  {full_url}")
                 elif status.startswith('3'):
@@ -379,6 +397,34 @@ class SmartFuzz:
 
         proc.wait()
         return found_paths, early_tech
+
+    def _clean_wordlist(self, wordlist: str) -> str:
+        """Return a wordlist path with comment (#...) and blank lines removed.
+
+        Only lines whose first non-space character is '#' are treated as
+        comments, so entries like 'umbraco/#/login' survive. If nothing needs
+        removing, the original path is returned; otherwise a temp copy is
+        written and tracked for deletion when the scan ends.
+        """
+        import tempfile
+        try:
+            raw = Path(wordlist).read_text(errors='replace').splitlines()
+        except Exception:
+            return wordlist
+        cleaned = [ln for ln in raw
+                   if ln.strip() and not ln.lstrip().startswith('#')]
+        if len(cleaned) == len(raw):
+            return wordlist                       # nothing to strip
+        try:
+            fh = tempfile.NamedTemporaryFile(
+                mode='w', suffix='.txt', prefix='smartfuzz_wl_',
+                delete=False, encoding='utf-8')
+            fh.write("\n".join(cleaned) + "\n")
+            fh.close()
+            self._temp_wordlists.append(fh.name)
+            return fh.name
+        except Exception:
+            return wordlist
 
     @staticmethod
     def _resolve_wordlist(tech: str):
@@ -576,8 +622,42 @@ class SmartFuzz:
                                stop_on_detect=False)
                 self.scanned_with.add(fallback)
 
+        # ── 401s → a file the GUI can run a bypass over ─────────────────────────
+        self._write_401_file()
+
         # ── Summary ────────────────────────────────────────────────────────────
         self._print_summary(detected_tech, header_tech)
+        self._cleanup_temp_wordlists()
+
+    def _write_401_file(self):
+        """Save every 401 endpoint to 401.txt and announce it.
+
+        The GUI watches for this marker line and offers to run the 403/401
+        bypass against the file when the scan finishes.
+        """
+        if not self.found_401:
+            return
+        out = Path('401.txt')
+        try:
+            out.write_text("\n".join(self.found_401) + "\n", encoding='utf-8')
+        except Exception as e:
+            print(f"  {C.YELLOW}[!] Could not write 401.txt: {e}{C.END}")
+            return
+        print()
+        print(f"  {C.YELLOW}{C.BOLD}[401] {len(self.found_401)} endpoint(s) "
+              f"returned 401 Unauthorized and were saved to "
+              f"{out.resolve()}{C.END}")
+        # A stable marker line the GUI greps for (do not reword without
+        # updating the handler in core/output.py).
+        print(f"[SMARTFUZZ-401] {out.resolve()} ({len(self.found_401)})")
+
+    def _cleanup_temp_wordlists(self):
+        for path in self._temp_wordlists:
+            try:
+                Path(path).unlink()
+            except Exception:
+                pass
+        self._temp_wordlists = []
 
     def _deep_scan(self, tech: str):
         """Run one technology's deep scan. Returns False if no wordlist exists.
