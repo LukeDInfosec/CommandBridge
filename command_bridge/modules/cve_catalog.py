@@ -118,6 +118,26 @@ def has_data(data=None):
 
 # ── matching a detected version against the cache ────────────────────────────
 
+def _records(entry):
+    """The CVE records in one product's cache entry.
+
+    New caches store a product as {cve_id: record} (so a delta can update one
+    CVE in place); older caches stored a plain list. Accept both.
+    """
+    if isinstance(entry, dict):
+        return list(entry.values())
+    if isinstance(entry, list):
+        return entry
+    return []
+
+
+def _index(entry):
+    """One product's entry as a {cve_id: record} dict, from either format."""
+    if isinstance(entry, dict):
+        return dict(entry)
+    return {r.get("cve"): r for r in (entry or []) if r.get("cve")}
+
+
 def _range_covers(rng, vt):
     """Does version-tuple vt fall inside one stored range dict?"""
     exact = rng.get("exact")
@@ -166,7 +186,7 @@ def match(vendor, product, version, data=None):
             keys.append(k)
     hits = {}
     for key in keys:
-        for rec in products.get(key, []):
+        for rec in _records(products.get(key)):
             for rng in rec.get("ranges", []):
                 try:
                     if _range_covers(rng, vt):
@@ -235,91 +255,196 @@ def _ranges_for(cve_obj, product):
     return out
 
 
-def _fetch_page(virtual_match, start_index, api_key, timeout=40):
-    params = {
-        "virtualMatchString": virtual_match,
-        "resultsPerPage": "2000",
-        "startIndex": str(start_index),
-    }
+#: Tracked products keyed by "vendor:product" for reverse lookup from a CVE.
+_TRACKED_BY_KEY = {f"{t['vendor'].lower()}:{t['product'].lower()}": t
+                   for t in TRACKED}
+
+#: NVD caps a lastModified window at 120 days.
+_DELTA_WINDOW = 118 * 86400
+
+
+def _iso(epoch):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000", time.gmtime(epoch))
+
+
+def _fetch_page(start_index, api_key, virtual_match=None,
+                last_mod_start=None, last_mod_end=None, timeout=60):
+    params = {"resultsPerPage": "2000", "startIndex": str(start_index)}
+    if virtual_match:
+        params["virtualMatchString"] = virtual_match
+    if last_mod_start and last_mod_end:
+        params["lastModStartDate"] = last_mod_start
+        params["lastModEndDate"] = last_mod_end
     url = NVD_ENDPOINT + "?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "CommandBridge-CVE-Catalogue",
-    })
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "CommandBridge-CVE-Catalogue"})
     if api_key:
         req.add_header("apiKey", api_key)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
 
-def refresh(report=None, products=None):
-    """Pull CVEs for every tracked product into the local cache.
+def _merge_cve(store, key, cid, record, counters):
+    """Add or update one CVE in store[key]. NEVER deletes anything.
 
-    `report(str)` streams progress. Returns a summary dict. Never fetches
-    anything but NVD, and sends only product CPE strings — no target data.
+    store[key] is kept as a {cve_id: record} dict. An existing CVE is updated
+    in place (so a re-score or a corrected range is reflected); a new CVE is
+    added. Nothing is ever removed — a product only ever grows or is corrected.
+    """
+    bucket = store.setdefault(key, {})
+    if not isinstance(bucket, dict):
+        bucket = _index(bucket)
+        store[key] = bucket
+    if cid in bucket:
+        if bucket[cid] != record:
+            bucket[cid] = record
+            counters["updated"] += 1
+    else:
+        bucket[cid] = record
+        counters["added"] += 1
+
+
+def _cve_tracked_keys(cve_obj):
+    """The tracked product keys whose CPE appears in this CVE's config."""
+    hit = set()
+    for conf in cve_obj.get("configurations") or []:
+        for node in conf.get("nodes") or []:
+            for cpe in node.get("cpeMatch") or []:
+                parts = cpe.get("criteria", "").split(":")
+                if len(parts) >= 5:
+                    k = f"{parts[3].lower()}:{parts[4].lower()}"
+                    if k in _TRACKED_BY_KEY:
+                        hit.add(k)
+    return hit
+
+
+def refresh(report=None, products=None, mode="auto"):
+    """Update the local CVE cache from NVD.
+
+    mode:
+      "full"  — pull every CVE for every tracked product and MERGE into the
+                cache (adds/updates; never removes). Used on first run.
+      "delta" — pull only CVEs modified since the last update and merge them.
+                Much faster; this is what a repeat click does.
+      "auto"  — delta when there is a dated cache to build on, else full.
+
+    Nothing is ever deleted: a product's CVE list only grows or is corrected
+    in place. `report(str)` streams progress. NVD is the only host contacted.
     """
     def say(text):
         if report:
             report(text)
 
     api_key = os.environ.get("CB_NVD_API_KEY", "").strip()
-    pace = 0.8 if api_key else 6.5         # stay under the rate limit
-    targets = TRACKED if products is None else [
-        t for t in TRACKED if t["name"] in products]
-
-    say("[i] Updating CVE data from the NVD API (services.nvd.nist.gov).")
-    if not api_key:
-        say("    No CB_NVD_API_KEY set — pacing requests to NVD's free "
-            "limit, so this takes a few minutes. Set that env var to an NVD "
-            "API key to go faster.")
-
+    pace = 0.8 if api_key else 6.5
     data = load()
-    store = data.get("products") or {}
-    total_cves = 0
+    store = {k: _index(v) for k, v in (data.get("products") or {}).items()}
+    last_updated = data.get("updated") or 0
+
+    use_delta = (mode == "delta" or (mode == "auto" and last_updated
+                 and any(store.values())))
+    if mode == "full":
+        use_delta = False
+
+    counters = {"added": 0, "updated": 0}
     failed = []
 
-    for t in targets:
-        vendor, product, part = t["vendor"], t["product"], t["part"]
-        key = f"{vendor.lower()}:{product.lower()}"
-        vm = f"cpe:2.3:{part}:{vendor}:{product}"
-        say(f"  [*] {t['name']} ({vm}) …")
-        records = {}
-        start = 0
+    if use_delta:
+        say("[i] Updating CVE data — DELTA (only CVEs changed at NVD since "
+            f"{_iso(last_updated)}). This is quick.")
+        # Walk [last_updated, now] in <=118-day windows (NVD caps at 120),
+        # with a small overlap so nothing on the boundary is missed.
+        now = time.time()
+        win_start = last_updated - 3600
         try:
-            while True:
-                page = _fetch_page(vm, start, api_key)
-                vulns = page.get("vulnerabilities") or []
-                for item in vulns:
-                    cve = item.get("cve") or {}
-                    cid = cve.get("id")
-                    if not cid:
-                        continue
-                    ranges = _ranges_for(cve, product)
-                    if not ranges:
-                        continue
-                    sev, score = _severity_of(cve)
-                    records[cid] = {
-                        "cve": cid, "severity": sev,
-                        "score": score, "ranges": ranges,
-                    }
-                total = page.get("totalResults", 0)
-                start += page.get("resultsPerPage", 0) or len(vulns)
-                if start >= total or not vulns:
-                    break
-                time.sleep(pace)
-            store[key] = list(records.values())
-            total_cves += len(records)
-            say(f"      {len(records)} version-pinned CVEs")
+            while win_start < now:
+                win_end = min(win_start + _DELTA_WINDOW, now)
+                s_iso, e_iso = _iso(win_start), _iso(win_end)
+                say(f"  [*] changes {s_iso} → {e_iso} …")
+                start = 0
+                while True:
+                    page = _fetch_page(start, api_key,
+                                       last_mod_start=s_iso, last_mod_end=e_iso)
+                    vulns = page.get("vulnerabilities") or []
+                    for item in vulns:
+                        cve = item.get("cve") or {}
+                        cid = cve.get("id")
+                        if not cid:
+                            continue
+                        for key in _cve_tracked_keys(cve):
+                            product = _TRACKED_BY_KEY[key]["product"]
+                            ranges = _ranges_for(cve, product)
+                            existing = key in store and cid in store[key]
+                            if not ranges and not existing:
+                                continue   # new CVE, nothing to match on — skip
+                            sev, score = _severity_of(cve)
+                            _merge_cve(store, key, cid, {
+                                "cve": cid, "severity": sev,
+                                "score": score, "ranges": ranges}, counters)
+                    total = page.get("totalResults", 0)
+                    start += page.get("resultsPerPage", 0) or len(vulns)
+                    if start >= total or not vulns:
+                        break
+                    time.sleep(pace)
+                win_start = win_end
         except urllib.error.HTTPError as exc:
-            failed.append(t["name"])
-            say(f"      [!] HTTP {exc.code} from NVD — skipped "
-                f"({'rate limited, slow down' if exc.code == 403 else exc.reason})")
+            failed.append("delta")
+            say(f"      [!] HTTP {exc.code} from NVD — delta interrupted; the "
+                f"cache was NOT changed from before this window.")
         except Exception as exc:                        # noqa: BLE001
-            failed.append(t["name"])
-            say(f"      [!] {type(exc).__name__}: {exc} — skipped")
-        time.sleep(pace)
+            failed.append("delta")
+            say(f"      [!] {type(exc).__name__}: {exc} — delta interrupted.")
+    else:
+        say("[i] Updating CVE data — FULL build from the NVD API. This takes "
+            "a few minutes" + ("" if api_key else " (no CB_NVD_API_KEY — paced "
+            "to NVD's free limit)") + ".")
+        targets = TRACKED if products is None else [
+            t for t in TRACKED if t["name"] in products]
+        for t in targets:
+            vendor, product, part = t["vendor"], t["product"], t["part"]
+            key = f"{vendor.lower()}:{product.lower()}"
+            vm = f"cpe:2.3:{part}:{vendor}:{product}"
+            say(f"  [*] {t['name']} ({vm}) …")
+            start, seen = 0, 0
+            try:
+                while True:
+                    page = _fetch_page(start, api_key, virtual_match=vm)
+                    vulns = page.get("vulnerabilities") or []
+                    for item in vulns:
+                        cve = item.get("cve") or {}
+                        cid = cve.get("id")
+                        if not cid:
+                            continue
+                        ranges = _ranges_for(cve, product)
+                        if not ranges:
+                            continue
+                        sev, score = _severity_of(cve)
+                        _merge_cve(store, key, cid, {
+                            "cve": cid, "severity": sev,
+                            "score": score, "ranges": ranges}, counters)
+                        seen += 1
+                    total = page.get("totalResults", 0)
+                    start += page.get("resultsPerPage", 0) or len(vulns)
+                    if start >= total or not vulns:
+                        break
+                    time.sleep(pace)
+                say(f"      {seen} version-pinned CVEs")
+            except urllib.error.HTTPError as exc:
+                failed.append(t["name"])
+                say(f"      [!] HTTP {exc.code} from NVD — skipped "
+                    f"({'rate limited' if exc.code == 403 else exc.reason}); "
+                    f"its existing cached CVEs were kept.")
+            except Exception as exc:                    # noqa: BLE001
+                failed.append(t["name"])
+                say(f"      [!] {type(exc).__name__}: {exc} — skipped.")
+            time.sleep(pace)
 
-    data = {"updated": time.time(), "products": store}
-    save(data)
-    say(f"[i] Done — {total_cves} CVEs cached across "
-        f"{len(store)} products. Saved to {CATALOGUE}.")
-    return {"cves": total_cves, "products": len(store), "failed": failed}
+    out = {"updated": time.time(), "products": store}
+    save(out)
+    total = cve_count(out)
+    say(f"[i] Done ({'delta' if use_delta else 'full'}) — "
+        f"{counters['added']} new, {counters['updated']} updated. "
+        f"{total} CVEs now cached across {len(store)} products.")
+    return {"cves": total, "added": counters["added"],
+            "updated": counters["updated"], "products": len(store),
+            "failed": failed, "mode": "delta" if use_delta else "full"}

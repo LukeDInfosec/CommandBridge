@@ -1,0 +1,497 @@
+"""JavaScript library fingerprinting + vulnerability knowledge for JS Investigator.
+
+Three layers, matching the design agreed with the operator:
+
+1. DETECTORS — how to recognise a library and pull its version out of a JS
+   file's URL or its source (retire.js style). Broad coverage.
+
+2. Bundled vulnerabilities (VULNS) — a conservative, offline set of
+   well-known library CVEs keyed by version range, so the tool works with no
+   network. The live OSV.dev lookup (osv.py) supplements this with anything
+   newer / broader.
+
+3. INVESTIGATION — the value-add. For a vulnerability, a machine-matchable
+   description of the *condition* that makes it actually exploitable: the
+   trigger text a human reads, plus regex `patterns` that are grepped against
+   the application's own JavaScript. This is what turns "you run a vulnerable
+   jQuery" into "…and your app passes location.hash to a selector, so it
+   likely applies" (or "…but nothing here uses that sink, so review manually").
+
+Everything here is DATA, grown by adding rows — no code change. Patterns are
+deliberately high-signal (a real sink, not just a keyword) so a match means
+something. A library with no investigation entry still lists its CVEs with the
+advisory text for manual review.
+"""
+
+from __future__ import annotations
+
+import re
+
+
+# ── version helpers ──────────────────────────────────────────────────────────
+
+def version_tuple(v: str):
+    """Leading dotted-numeric part as a tuple. '3.4.1' -> (3,4,1)."""
+    m = re.match(r"\d+(?:\.\d+)*", (v or "").strip())
+    return tuple(int(n) for n in m.group(0).split(".")) if m else ()
+
+
+def _lt(a: str, b: str) -> bool:
+    ta, tb = version_tuple(a), version_tuple(b)
+    return bool(ta) and ta < tb
+
+
+def _ge(a: str, b: str) -> bool:
+    ta, tb = version_tuple(a), version_tuple(b)
+    return bool(ta) and ta >= tb
+
+
+def in_range(version: str, below=None, at_or_above=None, exact=None) -> bool:
+    """Is `version` affected, given below / at_or_above / exact bounds?"""
+    if exact is not None:
+        return version_tuple(version) == version_tuple(exact)
+    ok = True
+    if at_or_above is not None:
+        ok = ok and _ge(version, at_or_above)
+    if below is not None:
+        ok = ok and _lt(version, below)
+    return ok
+
+
+# ── 1. DETECTORS ─────────────────────────────────────────────────────────────
+#
+# Each library maps to a list of (where, regex). `where` is "uri" (match the
+# script URL / filename) or "content" (match the file's source). group(1) of
+# the regex MUST capture the version. Content detectors win over URI ones.
+
+_V = r"(\d+\.\d+(?:\.\d+)?)"
+
+DETECTORS = {
+    "jquery": [
+        ("content", r"jQuery JavaScript Library v" + _V),
+        ("content", r"jQuery v" + _V),
+        ("uri", r"jquery[.-]" + _V + r"(?:\.min|\.slim)?\.js"),
+        ("content", r"jquery\.fn\.jquery\s*=\s*[\"']" + _V),
+    ],
+    "jquery-ui": [
+        ("content", r"jQuery UI[^\n]*?v?" + _V),
+        ("uri", r"jquery-ui[.-]" + _V),
+    ],
+    "jquery-migrate": [
+        ("content", r"jQuery Migrate[^\n]*?v?" + _V),
+        ("uri", r"jquery-migrate[.-]" + _V),
+    ],
+    "bootstrap": [
+        ("content", r"Bootstrap v" + _V),
+        ("uri", r"bootstrap[.-]" + _V),
+    ],
+    "angularjs": [
+        ("content", r"AngularJS v" + _V),
+        ("content", r"angular.*?\.version[^\n]{0,40}?full[\"']?\s*:\s*[\"']" + _V),
+        ("uri", r"angular[.-]" + _V),
+    ],
+    "angular": [
+        ("uri", r"@angular/core.*?" + _V),
+    ],
+    "react": [
+        ("content", r"React\.version\s*=\s*[\"']" + _V),
+        ("content", r"reactVersion\s*[:=]\s*[\"']" + _V),
+        ("uri", r"react[.-]" + _V),
+    ],
+    "react-dom": [
+        ("uri", r"react-dom[.-]" + _V),
+    ],
+    "vue": [
+        ("content", r"Vue\.version\s*=\s*[\"']" + _V),
+        ("content", r"/\*!\s*Vue\.js v" + _V),
+        ("uri", r"vue[.-]" + _V),
+    ],
+    "lodash": [
+        ("content", r"lodash[^\n]*?VERSION\s*=\s*[\"']" + _V),
+        ("content", r"/\*\*\s*@license\s*Lodash[^\n]*?" + _V),
+        ("uri", r"lodash[.-]" + _V),
+    ],
+    "underscore": [
+        ("content", r"underscore[^\n]*?VERSION\s*=\s*[\"']" + _V),
+        ("uri", r"underscore[.-]" + _V),
+    ],
+    "handlebars": [
+        ("content", r"Handlebars[^\n]*?VERSION\s*=\s*[\"']" + _V),
+        ("uri", r"handlebars[.-]" + _V),
+    ],
+    "moment": [
+        ("content", r"//!\s*moment\.js[^\n]*?" + _V),
+        ("content", r"moment\.version\s*=\s*[\"']" + _V),
+        ("uri", r"moment[.-]" + _V),
+    ],
+    "dompurify": [
+        ("content", r"DOMPurify\.version\s*=\s*[\"']" + _V),
+        ("uri", r"(?:purify|dompurify)[.-]" + _V),
+    ],
+    "axios": [
+        ("uri", r"axios[.-]" + _V),
+    ],
+    "backbone": [
+        ("content", r"Backbone\.VERSION\s*=\s*[\"']" + _V),
+        ("uri", r"backbone[.-]" + _V),
+    ],
+    "knockout": [
+        ("content", r"ko\.version\s*=\s*[\"']" + _V),
+        ("uri", r"knockout[.-]" + _V),
+    ],
+    "ember": [
+        ("uri", r"ember[.-]" + _V),
+    ],
+    "d3": [
+        ("content", r"d3[^\n]{0,20}version\s*=\s*[\"']" + _V),
+        ("uri", r"d3[.-]" + _V),
+    ],
+    "ckeditor": [
+        ("content", r"CKEDITOR\.version\s*=\s*[\"']" + _V),
+        ("uri", r"ckeditor[.-]" + _V),
+    ],
+    "tinymce": [
+        ("content", r"tinymce[^\n]{0,30}majorVersion[^\n]{0,20}" + _V),
+        ("uri", r"tinymce[.-]" + _V),
+    ],
+    "mootools": [
+        ("content", r"MooTools[^\n]{0,20}version\s*:\s*[\"']" + _V),
+        ("uri", r"mootools[.-]" + _V),
+    ],
+    "prototype": [
+        ("content", r"Prototype\.Version\s*=\s*[\"']" + _V),
+        ("uri", r"prototype[.-]" + _V),
+    ],
+    "select2": [
+        ("uri", r"select2[.-]" + _V),
+    ],
+    "swiper": [
+        ("uri", r"swiper[.-]" + _V),
+    ],
+    "chart.js": [
+        ("content", r"Chart\.js v" + _V),
+        ("uri", r"chart[.-]" + _V),
+    ],
+}
+
+#: Which npm package name each library maps to, for the OSV.dev lookup.
+OSV_PACKAGE = {
+    "jquery": "jquery", "jquery-ui": "jquery-ui",
+    "jquery-migrate": "jquery-migrate", "bootstrap": "bootstrap",
+    "angularjs": "angular", "angular": "@angular/core", "react": "react",
+    "react-dom": "react-dom", "vue": "vue", "lodash": "lodash",
+    "underscore": "underscore", "handlebars": "handlebars",
+    "moment": "moment", "dompurify": "dompurify", "axios": "axios",
+    "backbone": "backbone", "knockout": "knockout", "ember": "ember-source",
+    "d3": "d3", "ckeditor": "ckeditor4", "tinymce": "tinymce",
+    "mootools": "mootools", "prototype": "prototype",
+    "select2": "select2", "swiper": "swiper", "chart.js": "chart.js",
+}
+
+
+# ── 2. Bundled vulnerabilities (offline baseline) ────────────────────────────
+#
+# Conservative, well-known CVEs only — OSV supplies the rest. Each: the library,
+# the affected range (below / at_or_above / exact), identifiers, severity and a
+# one-line summary. `invest` optionally names an INVESTIGATION key.
+
+def _v(library, below=None, at_or_above=None, cves=(), severity="medium",
+       summary="", invest=None):
+    return {"library": library, "below": below, "at_or_above": at_or_above,
+            "cves": tuple(cves), "severity": severity, "summary": summary,
+            "invest": invest}
+
+
+VULNS = [
+    # ── jQuery ───────────────────────────────────────────────────────────────
+    _v("jquery", below="1.9.0", cves=("CVE-2012-6708",), severity="medium",
+       summary="$() treats a string starting with a hash as HTML — DOM XSS "
+               "when untrusted input reaches the selector.",
+       invest="jquery-selector-xss"),
+    _v("jquery", below="3.0.0", at_or_above="1.4.0", cves=("CVE-2015-9251",),
+       severity="medium",
+       summary="Cross-domain AJAX responses can execute script when dataType "
+               "is not set (text/javascript treated as executable).",
+       invest="jquery-ajax-crossdomain"),
+    _v("jquery", below="3.4.0", cves=("CVE-2019-11358",), severity="medium",
+       summary="Prototype pollution via $.extend(true, {}, …) with "
+               "attacker-controlled keys (__proto__).",
+       invest="jquery-extend-proto"),
+    _v("jquery", below="3.5.0", cves=("CVE-2020-11022", "CVE-2020-11023"),
+       severity="medium",
+       summary="Passing untrusted HTML containing certain self-closing tags "
+               "to DOM-manipulation methods (.html/.append/…) can XSS.",
+       invest="jquery-htmlprefilter-xss"),
+    # ── jQuery UI ────────────────────────────────────────────────────────────
+    _v("jquery-ui", below="1.12.0", cves=("CVE-2016-7103",), severity="medium",
+       summary="XSS in the dialog's closeText option.",
+       invest="jqueryui-closetext"),
+    _v("jquery-ui", below="1.13.0", cves=("CVE-2021-41182", "CVE-2021-41183",
+       "CVE-2021-41184"), severity="medium",
+       summary="XSS via the altField (datepicker) and *Text options when fed "
+               "untrusted values.",
+       invest="jqueryui-options-xss"),
+    # ── Bootstrap ────────────────────────────────────────────────────────────
+    _v("bootstrap", below="3.4.0", cves=("CVE-2018-14041", "CVE-2018-14042",
+       "CVE-2016-10735"), severity="medium",
+       summary="XSS through data-target / data-container and tooltip/popover "
+               "content rendered as HTML.",
+       invest="bootstrap-data-xss"),
+    _v("bootstrap", below="4.1.2", at_or_above="4.0.0",
+       cves=("CVE-2018-14040", "CVE-2018-14041", "CVE-2018-14042"),
+       severity="medium",
+       summary="XSS via collapse data-parent, scrollspy data-target and "
+               "tooltip/popover HTML.",
+       invest="bootstrap-data-xss"),
+    _v("bootstrap", below="4.3.1", at_or_above="4.0.0",
+       cves=("CVE-2019-8331",), severity="medium",
+       summary="XSS in tooltip/popover when the template/sanitiser is bypassed "
+               "with crafted data attributes.",
+       invest="bootstrap-data-xss"),
+    # ── lodash ───────────────────────────────────────────────────────────────
+    _v("lodash", below="4.17.12", cves=("CVE-2019-10744",), severity="high",
+       summary="Prototype pollution in defaultsDeep / merge / set via a "
+               "__proto__ key in attacker-controlled input.",
+       invest="lodash-proto"),
+    _v("lodash", below="4.17.21", at_or_above="4.17.12",
+       cves=("CVE-2020-8203", "CVE-2021-23337"), severity="high",
+       summary="Prototype pollution (zipObjectDeep/set) and command injection "
+               "via template with untrusted input.",
+       invest="lodash-proto"),
+    # ── Handlebars ───────────────────────────────────────────────────────────
+    _v("handlebars", below="4.0.14", cves=("CVE-2019-19919",), severity="high",
+       summary="Prototype pollution / RCE when compiling attacker-controlled "
+               "templates.",
+       invest="handlebars-template"),
+    _v("handlebars", below="4.7.7", at_or_above="4.0.14",
+       cves=("CVE-2021-23369", "CVE-2021-23383"), severity="high",
+       summary="Template RCE via lookup/with helpers when compiling untrusted "
+               "templates with certain options.",
+       invest="handlebars-template"),
+    # ── moment ───────────────────────────────────────────────────────────────
+    _v("moment", below="2.29.2", cves=("CVE-2022-24785",), severity="high",
+       summary="Path traversal via a crafted locale string passed to moment().",
+       invest="moment-locale"),
+    _v("moment", below="2.29.4", at_or_above="2.29.2",
+       cves=("CVE-2022-31129",), severity="high",
+       summary="ReDoS when parsing very long, attacker-controlled date "
+               "strings.",
+       invest="moment-redos"),
+    # ── AngularJS (1.x, EOL) ─────────────────────────────────────────────────
+    _v("angularjs", below="1.8.0", cves=("CVE-2019-10768", "CVE-2020-7676"),
+       severity="medium",
+       summary="Multiple client-side issues incl. prototype pollution and "
+               "sandbox/sanitiser bypasses leading to XSS.",
+       invest="angularjs-binding"),
+    _v("angularjs", below="1.8.3", at_or_above="1.8.0",
+       cves=("CVE-2022-25869", "CVE-2022-25844"), severity="medium",
+       summary="XSS via SVG/textarea interpolation and a $resource/locale "
+               "ReDoS.",
+       invest="angularjs-binding"),
+    # ── DOMPurify ────────────────────────────────────────────────────────────
+    _v("dompurify", below="2.0.17", cves=("CVE-2020-26870",), severity="medium",
+       summary="Sanitiser bypass (mutation XSS) — sanitised output could still "
+               "execute in some browsers.",
+       invest=None),
+    _v("dompurify", below="2.4.0", at_or_above="2.0.17",
+       cves=("CVE-2022-39299",), severity="medium",
+       summary="Sanitiser bypass via crafted nested markup.",
+       invest=None),
+]
+
+
+# ── 3. INVESTIGATION patterns ────────────────────────────────────────────────
+#
+# For a vuln's `invest` key: the human condition, and regex `patterns` that, if
+# found in the application's JavaScript, mean the vulnerable sink is actually
+# used here. A match → "likely applies"; nothing found → "not observed, review
+# manually"; no entry → "manual" (we can't auto-check it).
+
+def _p(condition, patterns):
+    return {"condition": condition,
+            "patterns": [re.compile(p, re.I) for p in patterns]}
+
+
+INVESTIGATION = {
+    "jquery-selector-xss": _p(
+        "Exploitable only where untrusted input reaches the jQuery selector, "
+        "e.g. $(location.hash) or $(decodeURIComponent(...)).",
+        [r"\$\(\s*(?:window\.)?location\.(?:hash|href|search)",
+         r"jQuery\(\s*(?:window\.)?location\.",
+         r"\$\(\s*decodeURIComponent",
+         r"\$\(\s*window\.name",
+         r"\$\(\s*['\"]#['\"]\s*\+"]),
+    "jquery-ajax-crossdomain": _p(
+        "Exploitable where $.ajax/$.get fetches cross-domain without pinning "
+        "dataType, so a malicious response can run as script.",
+        [r"\$\.(?:ajax|get)\(\s*[^)]*crossDomain\s*:\s*true",
+         r"\$\.getScript\(",
+         r"\$\.ajax\((?![^)]*dataType)"]),
+    "jquery-extend-proto": _p(
+        "Exploitable where $.extend(true, …) deep-merges attacker-controlled "
+        "objects (JSON from the URL, postMessage, etc.).",
+        [r"\$\.extend\(\s*true\s*,",
+         r"jQuery\.extend\(\s*true\s*,"]),
+    "jquery-htmlprefilter-xss": _p(
+        "Exploitable where untrusted HTML is passed to .html()/.append()/"
+        ".prepend()/.before()/.after()/.wrap().",
+        [r"\.html\(\s*(?:location|decodeURIComponent|window\.name|[a-z_]*param)",
+         r"\.(?:append|prepend|before|after|wrap)\(\s*(?:location|decodeURIComponent|window\.name)"]),
+    "jqueryui-closetext": _p(
+        "Exploitable where the dialog closeText option is set from untrusted "
+        "input.",
+        [r"closeText\s*:", r"\.dialog\(\s*\{[^}]*closeText"]),
+    "jqueryui-options-xss": _p(
+        "Exploitable where datepicker altField / *Text options take untrusted "
+        "values.",
+        [r"altField\s*:", r"\.datepicker\(", r"(?:prevText|nextText|closeText)\s*:"]),
+    "bootstrap-data-xss": _p(
+        "Exploitable where tooltip/popover title or content, or data-* "
+        "attributes, are built from untrusted input and rendered as HTML.",
+        [r"\.(?:tooltip|popover)\(\s*\{[^}]*html\s*:\s*true",
+         r"data-(?:template|target|container)\s*=",
+         r"\.(?:tooltip|popover)\(\s*\{[^}]*(?:title|content)\s*:"]),
+    "lodash-proto": _p(
+        "Exploitable where _.merge/_.mergeWith/_.defaultsDeep/_.set/_.setWith/"
+        "_.zipObjectDeep is called with attacker-controlled keys.",
+        [r"_\.(?:merge|mergeWith|defaultsDeep|set|setWith|zipObjectDeep)\(",
+         r"lodash\.(?:merge|set|defaultsDeep)\("]),
+    "handlebars-template": _p(
+        "Exploitable where Handlebars.compile() is given a template built from "
+        "untrusted input (templates, not just data).",
+        [r"Handlebars\.compile\(\s*(?:location|decodeURIComponent|[a-z_]*(?:input|param|data))",
+         r"Handlebars\.precompile\("]),
+    "moment-locale": _p(
+        "Exploitable where moment() / moment.locale() is given an "
+        "attacker-controlled locale string.",
+        [r"moment\.locale\(\s*(?:location|decodeURIComponent|[a-z_]*param)",
+         r"moment\(\s*[^,]+,\s*(?:location|[a-z_]*param)"]),
+    "moment-redos": _p(
+        "Exploitable where moment() parses long, attacker-controlled date "
+        "strings.",
+        [r"moment\(\s*(?:location|decodeURIComponent|window\.name|[a-z_]*param)"]),
+    "angularjs-binding": _p(
+        "Exploitable where user input reaches an Angular expression/binding or "
+        "$sce.trustAsHtml / ng-bind-html with untrusted data.",
+        [r"\$sce\.trustAsHtml\(",
+         r"ng-bind-html\s*=",
+         r"\$scope\.[a-z_]+\s*=\s*(?:location|decodeURIComponent)"]),
+}
+
+
+# ── detection ────────────────────────────────────────────────────────────────
+
+def detect(url: str, content: str):
+    """Return [(library, version)] found in one JS file (url + source)."""
+    content = content or ""
+    url = url or ""
+    found = {}
+    for library, rules in DETECTORS.items():
+        # Content detectors are more reliable than filename ones.
+        for where, pattern in rules:
+            hay = content if where == "content" else url
+            m = re.search(pattern, hay, re.I)
+            if m:
+                found[library] = m.group(1)
+                break
+    return list(found.items())
+
+
+def bundled_vulns(library: str, version: str):
+    """Bundled CVEs affecting this library version (offline baseline)."""
+    out = []
+    for v in VULNS:
+        if v["library"] != library:
+            continue
+        if in_range(version, below=v["below"], at_or_above=v["at_or_above"]):
+            out.append(v)
+    return out
+
+
+def investigate(invest_key, app_js: str):
+    """Grep the app's JS for a vuln's trigger patterns.
+
+    Returns (verdict, matched_snippets). verdict is "likely" (a sink was
+    found), "not_observed" (patterns exist but none matched here), or "manual"
+    (no pattern set for this vuln).
+    """
+    entry = INVESTIGATION.get(invest_key)
+    if not entry:
+        return "manual", []
+    hits = []
+    for pat in entry["patterns"]:
+        for m in pat.finditer(app_js or ""):
+            seg = (app_js[max(0, m.start() - 20):m.end() + 40]
+                   .replace("\n", " ").strip())
+            hits.append(seg)
+            if len(hits) >= 5:
+                break
+        if len(hits) >= 5:
+            break
+    return ("likely" if hits else "not_observed"), hits
+
+
+def investigation_condition(invest_key):
+    entry = INVESTIGATION.get(invest_key)
+    return entry["condition"] if entry else ""
+
+
+def library_names():
+    """All libraries the detector knows, for the UI autocomplete."""
+    return sorted(DETECTORS.keys())
+
+
+# ── OSV.dev live supplement ──────────────────────────────────────────────────
+
+OSV_ENDPOINT = "https://api.osv.dev/v1/query"
+
+
+def _osv_severity(advisory):
+    """Best-effort severity label from an OSV record."""
+    # OSV 'database_specific.severity' (GHSA) is a clean label when present.
+    ds = advisory.get("database_specific") or {}
+    sev = (ds.get("severity") or "").upper()
+    if sev in ("CRITICAL", "HIGH", "MEDIUM", "MODERATE", "LOW"):
+        return "MEDIUM" if sev == "MODERATE" else sev
+    # Else derive from a CVSS vector's base score if we can find one.
+    for s in advisory.get("severity") or []:
+        score = s.get("score", "")
+        m = re.search(r"/A:[NLH]", score)  # it's a vector, not a number
+        if m:
+            return "HIGH"  # vector present but unscored → treat as notable
+    return ""
+
+
+def osv_query(package: str, version: str, timeout=15):
+    """Query OSV.dev for advisories affecting an npm package version.
+
+    Returns [{"id", "cves"(tuple), "severity", "summary"}]. Network errors
+    return [] — the caller falls back to the bundled set. Sends only the public
+    package name and version, nothing about the target.
+    """
+    import json
+    import urllib.request
+    body = json.dumps({
+        "version": version,
+        "package": {"ecosystem": "npm", "name": package},
+    }).encode()
+    req = urllib.request.Request(
+        OSV_ENDPOINT, data=body,
+        headers={"Content-Type": "application/json",
+                 "User-Agent": "CommandBridge-JS-Investigator"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return []
+    out = []
+    for adv in data.get("vulns") or []:
+        aliases = adv.get("aliases") or []
+        cves = tuple(a for a in aliases if a.upper().startswith("CVE-"))
+        out.append({
+            "id": adv.get("id", ""),
+            "cves": cves or (adv.get("id", ""),),
+            "severity": _osv_severity(adv),
+            "summary": (adv.get("summary") or adv.get("details") or "")[:300],
+        })
+    return out

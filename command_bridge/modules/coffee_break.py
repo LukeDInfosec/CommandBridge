@@ -2903,7 +2903,10 @@ class CoffeeBreakMixin:
                 # hand — which is exactly what happened.
                 pretty = cb_issues.OBSOLETE_PROTOCOL_NAMES
                 version = bucket.get("version") or ""
-                if version in pretty:
+                if version in cb_issues.CANONICAL_PROTOCOL_TITLE:
+                    # The exact pentest-report finding name for this version.
+                    title = cb_issues.CANONICAL_PROTOCOL_TITLE[version]
+                elif version in pretty:
                     broken = version in ("sslv2", "sslv3")
                     title = (f"{pretty[version]} enabled"
                              + (" — broken protocol" if broken
@@ -3357,9 +3360,10 @@ class CoffeeBreakMixin:
                 stage.get("key", "testssl"),
                 severity=cb_issues.OBSOLETE_PROTOCOL_SEVERITY.get(
                     token, "MEDIUM"),
-                title=(f"{pretty} enabled — "
-                       + ("broken protocol" if broken
-                          else "deprecated protocol")),
+                title=cb_issues.CANONICAL_PROTOCOL_TITLE.get(
+                    token,
+                    f"{pretty} enabled — "
+                    + ("broken protocol" if broken else "deprecated protocol")),
                 variant=token)
             explanation = explanations.explain(
                 "obsolete_protocol", versions=[pretty], host=where,

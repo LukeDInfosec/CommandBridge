@@ -24,6 +24,14 @@ import ssl
 import datetime
 import urllib.request
 
+try:
+    from command_bridge.modules import tls_findings
+except Exception:                                           # noqa: BLE001
+    # Allow running this file directly (python3 ssl_cipher_check.py host).
+    sys.path.insert(0, os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
+    from command_bridge.modules import tls_findings
+
 # ── ANSI colours ──────────────────────────────────────────────────────────────
 RED    = "\033[91m"
 YELLOW = "\033[93m"
@@ -264,6 +272,9 @@ def main():
     accepted    = get_accepted_ciphers(scan_result)
     flat        = all_ciphers_flat(accepted)
     any_finding = False
+    # Collected for the canonical "SSL/TLS Report Findings" block at the end.
+    cert_data   = {}
+    extras      = {}
 
     # ── 1. Deprecated / Insecure Protocol Versions ───────────────────────────
     section("1. Deprecated / Insecure Protocol Versions")
@@ -284,6 +295,7 @@ def main():
     try:
         hb = scan_result.heartbleed
         if hb.status.name == "COMPLETED" and hb.result is not None:
+            extras["heartbleed"] = bool(hb.result.is_vulnerable_to_heartbleed)
             if hb.result.is_vulnerable_to_heartbleed:
                 any_finding = True
                 flag("CRITICAL", "HEARTBLEED (CVE-2014-0160)",
@@ -356,6 +368,9 @@ def main():
         reneg = scan_result.session_renegotiation
         if reneg.status.name == "COMPLETED" and reneg.result is not None:
             r = reneg.result
+            extras["insecure_renegotiation"] = bool(
+                r.accepts_client_renegotiation
+                or not r.supports_secure_renegotiation)
             if r.accepts_client_renegotiation:
                 any_finding = True
                 flag("MEDIUM", "Insecure client-initiated renegotiation accepted",
@@ -499,7 +514,8 @@ def main():
                     pass
 
                 # Self-signed
-                if leaf.subject == leaf.issuer:
+                self_signed = (leaf.subject == leaf.issuer)
+                if self_signed:
                     any_finding = True
                     flag("HIGH", "Self-signed certificate — not trusted by browsers/OS")
 
@@ -510,6 +526,46 @@ def main():
                     flag("HIGH", "Certificate chain NOT trusted by built-in CA stores")
                 else:
                     ok(f"Trust chain verified ({len(trusted)} certificate(s))")
+
+                # ── capture for the canonical report findings ───────────────
+                if not cert_data:        # first deployment only
+                    try:
+                        not_before = (leaf.not_valid_before_utc
+                                      if hasattr(leaf, "not_valid_before_utc")
+                                      else leaf.not_valid_before.replace(
+                                          tzinfo=datetime.timezone.utc))
+                        validity_days = (not_after - not_before).days
+                    except Exception:
+                        validity_days = None
+                    try:
+                        sig_hash = leaf.signature_hash_algorithm.name
+                    except Exception:
+                        sig_hash = ""
+                    # Wildcard: a '*.' in the CN or any SAN DNS name.
+                    wildcard = "*." in subject
+                    try:
+                        from cryptography.x509 import DNSName, SubjectAlternativeName
+                        san = leaf.extensions.get_extension_for_class(
+                            SubjectAlternativeName).value.get_values_for_type(DNSName)
+                        wildcard = wildcard or any(n.startswith("*.") for n in san)
+                    except Exception:
+                        pass
+                    # Incomplete chain: a valid chain exists but the server sent
+                    # fewer certs than the full path (missing intermediates).
+                    incomplete = (trusted is not None
+                                  and len(chain) < len(trusted))
+                    cert_data.update({
+                        "expired": days_left < 0,
+                        "days_left": days_left,
+                        "key_type": locals().get("key_type", ""),
+                        "key_size": locals().get("key_size", 0),
+                        "self_signed": self_signed,
+                        "chain_trusted": trusted is not None,
+                        "incomplete_chain": incomplete,
+                        "sig_hash": sig_hash,
+                        "wildcard": wildcard,
+                        "validity_days": validity_days,
+                    })
 
                 print()
         else:
@@ -613,6 +669,29 @@ def main():
             for cipher, key_size in sorted(accepted[ver], key=lambda x: (-(x[1] or 0), x[0])):
                 print(f"    {cipher}")
 
+    # ── 14. Report Findings (canonical titles) ────────────────────────────────
+    # Everything above is diagnostic detail. This block re-expresses the same
+    # observations under the exact finding names used in the pentest report,
+    # each coloured by risk (Red/High, Orange/Medium, Green/Low) with the
+    # evidence to copy and paste.
+    report_findings = tls_findings.detect(
+        set(accepted.keys()), flat, cert_data, extras)
+    section("14. SSL/TLS Report Findings")
+    if report_findings:
+        for f in report_findings:
+            sev = f["severity"]
+            col = {tls_findings.HIGH: RED, tls_findings.MEDIUM: YELLOW,
+                   tls_findings.LOW: GREEN}.get(sev, YELLOW)
+            print(f"  {col}{BOLD}{tls_findings.tag(sev)} {f['name']}{RESET}")
+            if f["evidence"]:
+                for line in f["evidence"].splitlines():
+                    print(f"  {DIM}{line}{RESET}")
+            print()
+        print(f"  {DIM}Note: 'SSL/TLS Certificate with known Hard Coded Private "
+              f"Keys' cannot be auto-detected and is never raised here.{RESET}")
+    else:
+        ok("No findings that map to a report title")
+
     # ── Summary ───────────────────────────────────────────────────────────────
     print(f"\n{BOLD}{'═' * 62}{RESET}")
     if any_finding:
@@ -622,10 +701,11 @@ def main():
     print(f"{BOLD}{'═' * 62}{RESET}\n")
 
     if json_path:
-        write_structured(json_path, host, port, accepted, flat)
+        write_structured(json_path, host, port, accepted, flat,
+                         cert_data, extras)
 
 
-def structured_result(host, port, accepted, flat):
+def structured_result(host, port, accepted, flat, cert_data=None, extras=None):
     """The scan as data: versions, suites with key sizes, vuln matches.
 
     Deliberately built from the SAME `accepted` / `flat` the printed
@@ -651,6 +731,8 @@ def structured_result(host, port, accepted, flat):
         if version in accepted:
             severity, reason = DEPRECATED_VERSIONS[version]
             deprecated[version] = {"severity": severity, "reason": reason}
+    report_findings = tls_findings.detect(
+        set(accepted.keys()), flat, cert_data or {}, extras or {})
     return {
         "tool": "ssl_cipher_check",
         "host": host,
@@ -664,13 +746,16 @@ def structured_result(host, port, accepted, flat):
         },
         "deprecated_protocols": deprecated,
         "vulnerabilities": vulns,
+        "report_findings": report_findings,
         "suite_count": len(flat),
     }
 
 
-def write_structured(path, host, port, accepted, flat):
+def write_structured(path, host, port, accepted, flat,
+                     cert_data=None, extras=None):
     try:
-        payload = structured_result(host, port, accepted, flat)
+        payload = structured_result(host, port, accepted, flat,
+                                    cert_data, extras)
         tmp = f"{path}.tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)

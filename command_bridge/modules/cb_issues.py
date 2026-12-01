@@ -159,7 +159,7 @@ ISSUES = {
         "CWE-522"),
     # ── TLS: the named attacks ───────────────────────────────────────────
     "lucky13": _issue(
-        "LOW", "Lucky 13 (CBC ciphers supported)",
+        "MEDIUM", "Lucky13",
         "The server negotiates CBC-mode cipher suites. The way TLS composes "
         "MAC-then-encrypt with CBC padding leaks, through the time taken to "
         "reject a record, whether the padding was well formed. Given enough "
@@ -180,7 +180,7 @@ ISSUES = {
         "Disable TLS 1.0 and 1.1 entirely.",
         "CWE-326", ("CVE-2011-3389",)),
     "poodle": _issue(
-        "HIGH", "POODLE (SSLv3 CBC padding oracle)",
+        "MEDIUM", "TLS/SSL POODLE Vulnerability",
         "SSLv3's CBC padding is not covered by the MAC, so a man in the middle "
         "who can force a downgrade to SSLv3 can decrypt a byte at a time.",
         "Disable SSLv3. There is no configuration that makes it safe.",
@@ -203,7 +203,7 @@ ISSUES = {
         "the TLS stack.",
         "CWE-203", ("CVE-2017-13099", "https://robotattack.org/")),
     "heartbleed": _issue(
-        "CRITICAL", "Heartbleed (memory disclosure in the TLS heartbeat)",
+        "HIGH", "OpenSSL Heartbleed",
         "The server returns up to 64KB of its own process memory for each "
         "malformed heartbeat request. That memory routinely contains session "
         "tokens, credentials and the server's private key. There is no trace "
@@ -225,7 +225,7 @@ ISSUES = {
         "Apply the F5 fix, or disable session tickets.",
         "CWE-200", ("CVE-2016-9244",)),
     "drown": _issue(
-        "CRITICAL", "DROWN (SSLv2 cross-protocol attack)",
+        "HIGH", "SSL DROWN Attack",
         "A server that still speaks SSLv2 anywhere on the same key lets an "
         "attacker decrypt recorded TLS sessions, even sessions made by clients "
         "that never used SSLv2.",
@@ -233,7 +233,7 @@ ISSUES = {
         "certificate.",
         "CWE-310", ("CVE-2016-0800",)),
     "freak": _issue(
-        "HIGH", "FREAK (export-grade RSA)",
+        "HIGH", "SSL/TLS EXPORT_RSA <= 512bit Cipher Suites Supported (FREAK)",
         "The server offers export cipher suites, so a man in the middle can "
         "force a 512-bit RSA key exchange and factor it in hours.",
         "Remove all EXPORT cipher suites.",
@@ -261,13 +261,13 @@ ISSUES = {
         "disable compression on responses containing tokens.",
         "CWE-310", ("CVE-2013-3587",)),
     "rc4": _issue(
-        "MEDIUM", "RC4 cipher suites supported",
+        "MEDIUM", "TLS/SSL Server Supports RC4 Cipher Algorithms",
         "RC4's keystream is measurably biased. A cookie sent across enough "
         "sessions can be recovered from those biases alone.",
         "Remove every RC4 suite from the cipher list.",
         "CWE-327", ("RFC 7465",)),
     "renegotiation": _issue(
-        "MEDIUM", "Insecure or client-initiated TLS renegotiation",
+        "MEDIUM", "SSL/TLS Renegotiation Handshakes MiTM Plaintext Data Injection",
         "Renegotiation without RFC 5746 binding lets an attacker prepend chosen "
         "plaintext to the victim's request; client-initiated renegotiation is "
         "in any case a cheap way to exhaust the server's CPU.",
@@ -291,7 +291,7 @@ ISSUES = {
         "Offer TLS 1.2 and 1.3 only.",
         "CWE-326", ("RFC 8996",)),
     "cert_expiring": _issue(
-        "LOW", "Certificate expires soon",
+        "LOW", "TLS Certificate Expires Soon (<30 days)",
         "The certificate is still valid but not for much longer. Worth "
         "raising because the failure mode is an outage plus a browser "
         "interstitial, and because a certificate close to expiry is often a "
@@ -300,14 +300,14 @@ ISSUES = {
         "something anyone has to remember.",
         "CWE-298"),
     "cert_expired": _issue(
-        "HIGH", "Certificate expired or not yet valid",
+        "MEDIUM", "Expired SSL Certificate",
         "Every client sees an interstitial warning, and the ones that do not — "
         "mobile apps, API clients — typically fail closed or, worse, are "
         "configured to ignore certificate errors entirely.",
         "Renew the certificate and automate the renewal.",
         "CWE-298"),
     "cert_untrusted": _issue(
-        "MEDIUM", "Certificate chain is not trusted",
+        "MEDIUM", "SSL Certificate Cannot Be Trusted",
         "The chain is self-signed, incomplete, or signed by an authority the "
         "client does not trust. Users are trained by it to click through the "
         "warning that would otherwise stop a real attack.",
@@ -322,19 +322,19 @@ ISSUES = {
         "this virtual host.",
         "CWE-297"),
     "cert_weak_signature": _issue(
-        "MEDIUM", "Weak certificate signature algorithm",
+        "MEDIUM", "SSL Certificate Signed with Weak Hashing Algorithm",
         "The certificate is signed with an algorithm (MD5, SHA-1) for which "
         "collisions are practical, so a forged certificate is possible.",
         "Reissue with SHA-256 or better.",
         "CWE-327"),
     "cert_weak_key": _issue(
-        "MEDIUM", "Weak certificate key size",
+        "MEDIUM", "SSL Certificate Chain Contains RSA Keys Less Than 2048 Bits",
         "The key is below the size now considered sound, which shortens the "
         "work needed to recover it.",
         "Reissue with a 2048-bit RSA key or a 256-bit elliptic curve key.",
         "CWE-326"),
     "weak_cipher": _issue(
-        "MEDIUM", "Weak cipher suites offered",
+        "MEDIUM", "SSL Weak Cipher Suites Supported",
         "The server accepts suites with no encryption, export-grade key sizes, "
         "or broken primitives. Any of them can be forced by an attacker who "
         "controls the handshake.",
@@ -958,7 +958,7 @@ ISSUES = {
         "if the exposure is unwanted.",
         "CWE-200"),
     "wildcard_certificate": _issue(
-        "INFO", "Wildcard certificate in use",
+        "LOW", "Wildcard SSL Certificate In Use",
         "The certificate is valid for every host under a domain. One "
         "private key therefore protects every one of those hosts, so a "
         "compromise anywhere it is deployed — including a host nobody is "
@@ -1680,7 +1680,7 @@ def severity_for(key, tool_severity=""):
 #: SSLv3, which testssl itself rates high — was averaged away.
 OBSOLETE_PROTOCOL_SEVERITY = {
     "sslv2": "HIGH",
-    "sslv3": "HIGH",
+    "sslv3": "MEDIUM",
     "tls1": "MEDIUM",
     "tls1_1": "MEDIUM",
 }
@@ -1692,6 +1692,16 @@ OBSOLETE_PROTOCOL_NAMES = {
     "sslv3": "SSLv3",
     "tls1": "TLS 1.0",
     "tls1_1": "TLS 1.1",
+}
+
+#: Canonical pentest-report finding title per obsolete protocol token, so
+#: a Coffee Break protocol finding carries the exact name used in the
+#: report (TLS 1.0 and 1.1 share one title).
+CANONICAL_PROTOCOL_TITLE = {
+    "sslv2":  "SSL Version 2 Detection",
+    "sslv3":  "SSL Version 3 Detection",
+    "tls1":   "TLS Version 1.0 / 1.1 Detection",
+    "tls1_1": "TLS Version 1.0 / 1.1 Detection",
 }
 
 

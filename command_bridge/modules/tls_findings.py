@@ -1,0 +1,219 @@
+"""Canonical TLS/SSL report findings.
+
+The SSL/TLS scan gathers a lot (accepted protocol versions, every cipher suite
+and its key size, certificate details). This module turns that raw data into
+the exact finding names a pentest report uses, each with a fixed severity
+(Low=green, Medium=orange, High=red) and copy-paste evidence.
+
+Severities here are sensible defaults from common pentest practice; they are
+data (SEVERITY on each row), so the operator changes a rating by editing one
+line. Nothing is detected that the scan did not actually observe.
+
+detect() is a pure function over already-collected data, so it is fully
+testable without a network.
+"""
+
+from __future__ import annotations
+
+import re
+
+LOW, MEDIUM, HIGH = "LOW", "MEDIUM", "HIGH"
+
+#: Canonical finding → (report name, default severity). Order here is also the
+#: order findings are considered; output is re-sorted worst-first.
+CATALOG = {
+    "sslv2":           ("SSL Version 2 Detection", HIGH),
+    "sslv3":           ("SSL Version 3 Detection", MEDIUM),
+    "tls10_11":        ("TLS Version 1.0 / 1.1 Detection", MEDIUM),
+    "poodle":          ("TLS/SSL POODLE Vulnerability", MEDIUM),
+    "drown":           ("SSL DROWN Attack", HIGH),
+    "heartbleed":      ("OpenSSL Heartbleed", HIGH),
+    "freak":           ("SSL/TLS EXPORT_RSA <= 512bit Cipher Suites Supported "
+                        "(FREAK)", HIGH),
+    "anon_ciphers":    ("SSL Anonymous Cipher Suites Supported", HIGH),
+    "rc4":             ("TLS/SSL Server Supports RC4 Cipher Algorithms", MEDIUM),
+    "lucky13":         ("Lucky13", MEDIUM),
+    "weak_ciphers":    ("SSL Weak Cipher Suites Supported", MEDIUM),
+    "static_key":      ("TLS/SSL Static Key Ciphers", LOW),
+    "renegotiation":   ("SSL/TLS Renegotiation Handshakes MiTM Plaintext Data "
+                        "Injection", MEDIUM),
+    "cert_expired":    ("Expired SSL Certificate", MEDIUM),
+    "expires_soon":    ("TLS Certificate Expires Soon (<30 days)", LOW),
+    "long_expiry":     ("Long Expiry on SSL Certificate", LOW),
+    "self_signed":     ("Self Signed SSL Certificate", MEDIUM),
+    "untrusted":       ("SSL Certificate Cannot Be Trusted", MEDIUM),
+    "incomplete_chain": ("Incomplete TLS Certification Chain", LOW),
+    "weak_rsa_key":    ("SSL Certificate Chain Contains RSA Keys Less Than 2048 "
+                        "Bits", MEDIUM),
+    "weak_hash":       ("SSL Certificate Signed with Weak Hashing Algorithm",
+                        MEDIUM),
+    "wildcard":        ("Wildcard SSL Certificate In Use", LOW),
+    "hardcoded_keys":  ("SSL/TLS Certificate with known Hard Coded Private Keys",
+                        HIGH),
+}
+
+_RANK = {HIGH: 0, MEDIUM: 1, LOW: 2}
+
+
+# ── cipher classification ────────────────────────────────────────────────────
+
+def _is_cbc(name):      return "CBC" in name.upper()
+def _is_rc4(name):      return "RC4" in name.upper()
+def _is_anon(name):
+    u = name.upper()
+    return "ANON" in u or "_ADH_" in u or "ADH-" in u or "AECDH" in u
+def _is_export(name):
+    u = name.upper()
+    return "EXPORT" in u or "_EXP_" in u or "EXP-" in u or "EXP1024" in u
+def _is_null(name):     return "NULL" in name.upper()
+def _is_des(name):
+    u = name.upper()
+    # DES and 3DES (Sweet32) are both weak by modern standards.
+    return "DES" in u
+def _is_static_key(name):
+    # Forward secrecy comes only from (EC)DHE. A classic suite with "WITH" and
+    # no DHE/ECDHE uses a static key exchange (RSA/DH/ECDH/PSK). TLS 1.3 suites
+    # have no "WITH" and are always ephemeral, so they are excluded.
+    u = name.upper()
+    return "WITH" in u and "DHE" not in u        # 'DHE' also matches ECDHE
+
+
+def _weak_cipher(name, bits):
+    u = name.upper()
+    return (_is_rc4(name) or _is_des(name) or _is_null(name) or _is_export(name)
+            or "MD5" in u or _is_anon(name) or (bits and 0 < bits < 128))
+
+
+def _evidence(suites):
+    return "\n".join(f"    {s}" for s in sorted(suites))
+
+
+# ── detection ────────────────────────────────────────────────────────────────
+
+def detect(accepted, ciphers, cert=None, extras=None):
+    """Return canonical findings from scan data.
+
+    accepted : iterable of version labels present, e.g. {"SSL 3.0","TLS 1.2"}.
+    ciphers  : {cipher_name: key_size_bits} across all versions.
+    cert     : dict with keys (all optional): expired(bool), days_left(int),
+               key_type(str), key_size(int), self_signed(bool),
+               chain_trusted(bool), incomplete_chain(bool), sig_hash(str),
+               wildcard(bool), validity_days(int), empty_chain(bool).
+    extras   : dict with keys (optional): heartbleed(bool),
+               insecure_renegotiation(bool).
+
+    Returns [{key, name, severity, evidence}] sorted High→Low.
+    """
+    accepted = set(accepted or [])
+    ciphers = dict(ciphers or {})
+    cert = cert or {}
+    extras = extras or {}
+    out = []
+
+    def add(key, evidence=""):
+        name, sev = CATALOG[key]
+        out.append({"key": key, "name": name, "severity": sev,
+                    "evidence": evidence})
+
+    names = list(ciphers.keys())
+
+    # ── protocol versions ────────────────────────────────────────────────────
+    if "SSL 2.0" in accepted:
+        add("sslv2", "SSLv2 was accepted by the server.")
+        add("drown", "SSLv2 is enabled; any server sharing this certificate's "
+                     "RSA key allows cross-protocol decryption of TLS sessions "
+                     "(CVE-2016-0800).")
+    if "SSL 3.0" in accepted:
+        add("sslv3", "SSLv3 was accepted by the server.")
+        cbc = [n for n in names if _is_cbc(n)]
+        if cbc:
+            add("poodle", "SSLv3 is enabled with CBC cipher suites, which are "
+                          "vulnerable to the padding-oracle (POODLE, "
+                          "CVE-2014-3566):\n" + _evidence(cbc))
+    if "TLS 1.0" in accepted or "TLS 1.1" in accepted:
+        vers = [v for v in ("TLS 1.0", "TLS 1.1") if v in accepted]
+        add("tls10_11", "Deprecated protocol(s) accepted: " + ", ".join(vers))
+
+    # ── cipher findings ──────────────────────────────────────────────────────
+    freak = [n for n in names if _is_export(n) and "RSA" in n.upper()]
+    if freak:
+        add("freak", "Export-grade RSA cipher suites (<=512-bit) are "
+                     "supported, enabling the FREAK downgrade (CVE-2015-0204):"
+                     "\n" + _evidence(freak))
+    anon = [n for n in names if _is_anon(n)]
+    if anon:
+        add("anon_ciphers", "Anonymous (no certificate authentication) cipher "
+                            "suites are supported, allowing MitM:\n"
+                            + _evidence(anon))
+    rc4 = [n for n in names if _is_rc4(n)]
+    if rc4:
+        add("rc4", "RC4 cipher suites are supported (biased keystream, "
+                   "CVE-2013-2566 / Bar-Mitzvah):\n" + _evidence(rc4))
+    cbc = [n for n in names if _is_cbc(n)]
+    if cbc:
+        add("lucky13", "CBC-mode cipher suites are supported and are subject "
+                       "to the Lucky-13 timing attack (CVE-2013-0169):\n"
+                       + _evidence(cbc))
+    weak = [n for n in names if _weak_cipher(n, ciphers.get(n, 0))]
+    if weak:
+        add("weak_ciphers", "Weak cipher suites (RC4 / DES / 3DES / NULL / "
+                            "EXPORT / MD5 / <128-bit) are supported:\n"
+                            + _evidence(weak))
+    static = [n for n in names if _is_static_key(n)]
+    if static:
+        add("static_key", "Cipher suites without forward secrecy (static "
+                          "RSA/DH key exchange) are supported — one key "
+                          "compromise decrypts all past sessions:\n"
+                          + _evidence(static))
+
+    # ── renegotiation (from sslyze) ─────────────────────────────────────────
+    if extras.get("insecure_renegotiation"):
+        add("renegotiation", "The server accepts insecure client-initiated / "
+                             "unsecured renegotiation (CVE-2009-3555), "
+                             "permitting MitM plaintext injection.")
+    if extras.get("heartbleed"):
+        add("heartbleed", "The server is vulnerable to Heartbleed "
+                          "(CVE-2014-0160) — heap memory (keys, cookies, "
+                          "credentials) can be read remotely.")
+
+    # ── certificate findings ─────────────────────────────────────────────────
+    if cert:
+        days = cert.get("days_left")
+        if cert.get("expired") or (days is not None and days < 0):
+            add("cert_expired", f"The certificate has expired"
+                + (f" ({abs(days)} days ago)." if days is not None else "."))
+        elif days is not None and 0 <= days < 30:
+            add("expires_soon", f"The certificate expires in {days} days.")
+        if cert.get("validity_days") and cert["validity_days"] > 398:
+            add("long_expiry", f"The certificate's validity period is "
+                               f"{cert['validity_days']} days (> 398), exceeding "
+                               f"the CA/Browser Forum maximum.")
+        if cert.get("self_signed"):
+            add("self_signed", "The certificate is self-signed and is not "
+                               "trusted by browsers or operating systems.")
+        elif cert.get("chain_trusted") is False:
+            add("untrusted", "The certificate chain could not be validated "
+                             "against the trusted CA stores.")
+        if cert.get("incomplete_chain"):
+            add("incomplete_chain", "The server did not present the "
+                                    "intermediate certificate(s) needed to "
+                                    "build a complete chain to a trusted root.")
+        ks = cert.get("key_size")
+        if cert.get("key_type", "").upper().find("RSA") >= 0 and ks and ks < 2048:
+            add("weak_rsa_key", f"The certificate uses a {ks}-bit RSA key "
+                                f"(< 2048 bits).")
+        sig = (cert.get("sig_hash") or "").lower()
+        if sig and any(w in sig for w in ("md5", "md2", "sha1")):
+            add("weak_hash", f"The certificate is signed with a weak hashing "
+                             f"algorithm ({cert.get('sig_hash')}).")
+        if cert.get("wildcard"):
+            add("wildcard", "A wildcard certificate (*.domain) is in use; a key "
+                            "compromise affects every covered subdomain.")
+
+    out.sort(key=lambda f: (_RANK.get(f["severity"], 9), f["name"]))
+    return out
+
+
+def tag(severity):
+    return {HIGH: "[HIGH]", MEDIUM: "[MEDIUM]", LOW: "[LOW]"}.get(severity,
+                                                                  "[MEDIUM]")
