@@ -1,7 +1,7 @@
 ================================================================================
  COMMAND BRIDGE v4 — PROJECT REFERENCE & CHANGELOG
  (Reference doc for Claude / future sessions. Keep this updated after changes.)
- Last updated: 2026-11-26
+ Last updated: 2026-12-01
 ================================================================================
 
 HOW TO USE THIS FILE
@@ -18,6 +18,265 @@ HOW TO USE THIS FILE
 ================================================================================
  CHANGELOG (most recent first)
 ================================================================================
+
+## 2026-12-01 — TLS/SSL FINDINGS USE THE REPORT TAXONOMY (6.12.24)
+
+The SSL/TLS checks now report under the exact finding names used in the
+pentest report, colour-coded by risk (Red=High, Orange=Medium, Green=Low)
+with copy-paste evidence.
+
+New file:
+ - modules/tls_findings.py — canonical taxonomy + pure detection.
+     CATALOG: 23 canonical finding names -> (report title, default severity).
+     detect(accepted, ciphers, cert, extras) -> [{key,name,severity,evidence}]
+       sorted worst-first. Pure function over already-collected scan data,
+       so fully testable with no network (tests/test_tls_findings.py, 32).
+     Cipher classifiers (_is_cbc/_is_rc4/_is_anon/_is_export/_is_static_key,
+       _weak_cipher) decide findings from the suites that were negotiated.
+     NOTE: "SSL/TLS Certificate with known Hard Coded Private Keys" is in the
+       CATALOG but NEVER auto-raised — known hard-coded keys can't be detected
+       from a scan. Flagged to the operator in the output.
+
+Standalone SSL/TLS Analysis (modules/ssl_cipher_check.py):
+ - new "14. SSL/TLS Report Findings" section at the end re-expresses every
+   observation under the canonical titles, coloured by risk, evidence inline.
+ - cert section now fills cert_data (expired, days_left, key_type/size,
+   self_signed, chain_trusted, incomplete_chain, sig_hash, wildcard,
+   validity_days); Heartbleed + renegotiation feed `extras`.
+ - JSON output gains a "report_findings" array (same data as the printed
+   block), so anything reading the artefact gets the canonical findings too.
+
+Coffee Break — renamed TLS findings to the report taxonomy (cb_issues.py
+titles + severities, and the per-version protocol title in coffee_break.py):
+   lucky13   -> "Lucky13" (LOW->MEDIUM)
+   poodle    -> "TLS/SSL POODLE Vulnerability" (HIGH->MEDIUM)
+   heartbleed-> "OpenSSL Heartbleed" (CRITICAL->HIGH)
+   drown     -> "SSL DROWN Attack" (CRITICAL->HIGH)
+   freak     -> "SSL/TLS EXPORT_RSA <= 512bit Cipher Suites Supported (FREAK)"
+   rc4       -> "TLS/SSL Server Supports RC4 Cipher Algorithms"
+   renegotiation -> "SSL/TLS Renegotiation Handshakes MiTM Plaintext Data Injection"
+   cert_expired  -> "Expired SSL Certificate" (HIGH->MEDIUM)
+   cert_expiring -> "TLS Certificate Expires Soon (<30 days)"
+   cert_untrusted-> "SSL Certificate Cannot Be Trusted"
+   cert_weak_signature -> "SSL Certificate Signed with Weak Hashing Algorithm"
+   cert_weak_key -> "SSL Certificate Chain Contains RSA Keys Less Than 2048 Bits"
+   weak_cipher   -> "SSL Weak Cipher Suites Supported"
+   wildcard_certificate -> "Wildcard SSL Certificate In Use" (INFO->LOW)
+   obsolete protocol per-version titles ->
+     sslv2 "SSL Version 2 Detection" (HIGH),
+     sslv3 "SSL Version 3 Detection" (HIGH->MEDIUM),
+     tls1/tls1_1 "TLS Version 1.0 / 1.1 Detection" (MEDIUM).
+ - NOT renamed (no canonical title fits; left as-is): beast, sweet32, robot,
+   ccs, ticketbleed, logjam, crime, breach, fallback, cert_hostname,
+   tls_weak_signature_alg ("Weak signature algorithms offered for TLS 1.2" —
+   a handshake signature_algorithms issue, distinct from the cert-signature
+   finding, so it keeps its own name).
+ - Tests updated for the new titles/severities (test_coffee_break,
+   test_gui_smoke). Full suite green.
+
+
+## 2026-12-01 — NEW: JS INVESTIGATOR (Web) (6.12.23)
+
+New Web-section feature: crawl a site in scope, fingerprint its JavaScript
+libraries, load their CVEs, and check whether each vulnerability actually
+applies to the app — instead of chasing CVEs whose trigger the app never uses.
+
+New files:
+ - modules/js_vuln_db.py — three layers:
+     DETECTORS: library+version fingerprints (retire.js style), ~25 libs.
+     VULNS: conservative bundled offline CVE set keyed by version range
+       (jQuery, jQuery-UI, Bootstrap, lodash, handlebars, moment, AngularJS,
+        DOMPurify) with severity + summary.
+     INVESTIGATION: the value-add — per vuln, the human trigger CONDITION plus
+       regex patterns grepped against the app's own JS to decide
+       likely/not-observed. osv_query() = live OSV.dev supplement (npm
+       ecosystem) layered on top; degrades to [] offline.
+ - modules/js_investigator.py — _InvestigatorWorker: in-scope spider (same
+   registrable domain; collects JS from anywhere, crawls pages only in scope),
+   fetch+detect, merge bundled+OSV vulns per library version, investigate each
+   against the concatenated app JS. JsInvestigatorMixin + threaded handler,
+   report with [✖] LIKELY APPLIES (evidence) / [✔] not observed / [REVIEW].
+ - UI (tabs_web.py): "🔬 JS Investigator" card with a library autocomplete
+   combobox ("All libraries" or focus one) + Investigate button. Mixin added
+   to window.py.
+
+Heuristic, not proof — findings say so. Deep pattern set seeded (jQuery,
+lodash, bootstrap, handlebars, moment, angularjs, …), extensible by adding
+rows. tests/test_js_vuln_db.py (22). GUI smoke 377, verify OK.
+Note: OSV needs internet at scan time; the bundled layer works offline.
+
+## 2026-12-01 — CVE CATALOGUE: INCREMENTAL DELTA UPDATES (6.12.22)
+
+Update CVE Data no longer re-pulls everything each click. cve_catalog.py:
+ - Storage is now {cve_id: record} per product (old list caches auto-convert
+   on read/save), so a single CVE can be merged in place.
+ - refresh(mode): "full" (first run / rebuild) pulls every CVE per product;
+   "delta" pulls only CVEs NVD modified since the last update (one global
+   lastModStartDate query, chunked into <=118-day windows with a 1h overlap)
+   and maps each to its tracked product; "auto" (the default) does delta when
+   a dated cache exists, else full.
+ - MERGE SEMANTICS: _merge_cve only ADDS new CVEs and UPDATES existing ones
+   in place (a re-score / corrected range is reflected). It NEVER deletes —
+   a product's list only ever grows or is corrected, per the requirement not
+   to risk removing stored data. A failed delta/full leaves the prior cache
+   intact. Summary reports "N new, M changed".
+ - UI (tabs_target.py): left-click = auto (quick delta after the first
+   build); right-click → "Force full rebuild" as the safety valve.
+
+So: first click = full build (minutes); every click after = seconds.
+Tests: test_cve_catalog.py now 27 (merge add/update/never-remove, old-list
+backward compat, product mapping).
+
+## 2026-11-30 — SMARTFUZZ BANNER FIX + BYLINE (6.12.21)
+
+The ANSI-Shadow banner's trailing 'ZZ' used malformed glyphs that read as
+'77' in a terminal (SMARTFU77). Replaced with the correct ansi_shadow art
+so it reads SMARTFUZZ, and added a 'By Luke Dawson' line underneath.
+smartfuzz.py _banner() only.
+
+## 2026-11-30 — REMOVE DUPLICATE JS BUTTON (6.12.20)
+
+"Retrieve & Analyse JS Files" and "JS Recon & Analysis" shared the same
+analysis engine but differed only in acquisition. Kept the more accurate /
+self-contained one (JS Recon: in-memory Python spider, no wget dependency,
+captures third-party JS, fetches source maps live) and removed the wget
+download variant.
+ - tabs_web.py: removed the Retrieve button; regrouped the JS buttons so the
+   grid has no hole (JS lib + JS Recon on row 1).
+ - js_analysis.py: removed run_retrieve_and_analyse_js, _analyse_retrieved_js,
+   run_downloaded_js_analysis and the _LocalJsAnalysisWorker class. run_js_
+   analysis / _JsAnalysisWorker (the kept path) untouched.
+ - cards.py: removed the web_retrieve_js click branch. status.py: updated a
+   docstring example to a current button name.
+
+GUI smoke 377, verify_startup OK.
+
+## 2026-11-30 — SEVERITY COLOURS, CIPHER BITS, DALFOX WORKERS (6.12.19)
+
+1. Severity colours (widgets/console.py severity_tag_pattern handler):
+   Low → green, Medium → orange, High → red, Critical → purple (#a855f7).
+   Was Low=yellow, Critical=red. Affects every [SEVERITY] tag, incl. the
+   TLS/SSL scan.
+2. ssl_cipher_check.py: dropped the trailing key size (256/128) from the
+   cipher listing lines (print_vuln_block and the per-version accepted
+   list) — the suite name already carries AES_256/AES_128. The JSON still
+   records bits.
+3. Dalfox (ui/tabs_web.py web_dalfox): added '--worker 5' so it stops
+   defaulting to 100 concurrent workers (loud, hard on the target).
+
+GUI smoke 377, verify_startup OK.
+
+## 2026-11-30 — HEADER OUTPUT, SMARTFUZZ WORDLIST/401, REDIRECT VERDICT, COPY FIX (6.12.18)
+
+Five fixes:
+1. HTTP Security Header Analysis (web_testing.py): dropped the stock
+   past-tense "report paragraph" (_generate_security_report_paragraph
+   removed). Output is now the per-issue "Summary of Issues" sentences
+   (what was detected + why it's a misconfiguration) plus the captured
+   request/response as evidence — nothing to paste as prose.
+2. SmartFuzz wordlist noise (smartfuzz.py): ffuf was fuzzing the '#'
+   comment lines in the bundled lists, producing bogus
+   "[200] https://host/# <comment>" rows (the '#' is a fragment, so the
+   server answered for '/'). _run_ffuf now strips comment/blank lines to a
+   temp wordlist first (keeping real entries like 'umbraco/#/login'),
+   cleaned up at scan end. The /# spam is gone and URLs are clean/clickable.
+3. SmartFuzz 401 capture (smartfuzz.py): every 401 across all phases is
+   collected and written to 401.txt in the output dir, announced with a
+   [SMARTFUZZ-401] marker line. core/output.py watches for it and, after a
+   SmartFuzz run, offers (themed Yes/No) to run the access-bypass tricks
+   (BYPASS_TRICKS, reused from coffee_break) over the file on a worker
+   thread; successful bypasses print as [OK] (green). _offer_smartfuzz_401_
+   bypass / _run_401_bypass / _on_401_bypass_done.
+4. HTTP→HTTPS Redirect verdict (web_testing.py): added a single
+   colour-coded verdict line — [✖] VULNERABLE (red) for a cleartext
+   redirect / plain-HTTP content, [✔] NOT VULNERABLE (green) for an
+   HTTPS-only posture — on top of the captured request/response.
+5. Console copy (widgets/console.py): createMimeDataFromSelection only
+   replaced U+2029; the console's <br> line breaks are U+2028, so copied
+   multi-line output (a captured request) pasted onto ONE line. Now
+   normalises U+2028, U+2029 and CR to '\n', so paste matches the screen.
+
+GUI smoke 377, verify_startup OK.
+
+## 2026-11-30 — UPDATABLE NVD CVE CATALOGUE + "UPDATE CVE DATA" BUTTON (6.12.17)
+
+Counterpart to the existing "Update Version Data": the CVE knowledge behind
+the nmap service findings is now refreshable, not frozen in source.
+
+ - NEW modules/cve_catalog.py — mirrors version_catalog.py
+   (load/save/age_days/refresh over ~/.config/CommandBridge/cve_catalog.json).
+   refresh() pulls CVEs for a tracked set of fingerprintable products
+   (RouterOS, OpenSSH, Apache httpd/Tomcat, nginx, vsftpd, ProFTPD, Samba,
+   Exim, PHP, OpenSSL, IIS, Webmin, Elasticsearch, MySQL/MariaDB/Postgres,
+   Redis, MongoDB, Jenkins, ...) from the NVD API 2.0, extracting each CVE's
+   cpeMatch version ranges (start/end Including/Excluding, or exact) and CVSS
+   severity. Paces itself under NVD's free rate limit; honours CB_NVD_API_KEY.
+   match(vendor, product, version) answers which cached CVEs cover a version
+   (a wildcard range with no bounds is treated as too broad to assert).
+ - service_cve.analyze() now consults the cache: a detected version is
+   matched against it and any hits become findings alongside the built-in
+   table, so an updated cache flags versions the table never listed (e.g.
+   nginx 1.20.1 → CVE-2021-23017) and they drop out of the REVIEW section.
+ - New "Update CVE Data" button in Settings → Tools (tabs_target.py
+   run_update_cves / _on_cves_done / _refresh_cve_age), threaded like the
+   version refresh, with an age caption. NVD-only outbound, no target data.
+
+ Tests: tests/test_cve_catalog.py (20 passing) covers NVD parsing, CVSS v2
+ severity derivation, range matching and cache round-trip. service_cve 33,
+ GUI smoke 377, verify_startup OK.
+
+## 2026-11-30 — SERVICE CVE DETECTION: BROADER TABLE + REVIEW FALLBACK (6.12.16)
+
+Follow-up to 6.12.15 so detection is general, not just the MikroTik case:
+ - Expanded modules/service_cve.py with branch-aware predicates and more
+   entries: Apache Tomcat Ghostcat (CVE-2020-1938, per-branch so a patched
+   8.5.x is NOT falsely flagged), OpenSSH regreSSHion (CVE-2024-6387, 8.5p1-
+   9.7p1, noted that distros backport), Webmin <=1.920 RCE, Elasticsearch
+   Groovy RCE, UnrealIRCd 3.2.8.1 backdoor, PHP 8.1.0-dev backdoor, ProFTPD
+   1.3.3c backdoor — on top of the existing RouterOS/vsftpd/Apache/Samba/
+   Exim/IIS/OpenSSH-enum/PHP-CGI/Heartbleed set.
+ - version_tuple now takes only the leading dotted-numeric run, so a
+   portable/packaging suffix (7.2p2, 1.3.3c, 8.1.0-dev) no longer invents an
+   extra component that broke comparisons and de-duplication.
+ - NEW generic fallback: review_services()/analyze() read nmap CPE lines and
+   list every version-pinned service the table did NOT confidently flag under
+   "VERSIONED SERVICES TO REVIEW", each with a direct NVD CVE-search link and
+   the right port line. So nothing with a version silently passes as green —
+   it is either a confident finding or a review row. A confidently-flagged
+   service is not double-listed.
+ - Console colours the [REVIEW] tag (info colour). output.py hook now calls
+   analyze() and renders both sections.
+   Tests: test_service_cve.py now 33 passing.
+
+## 2026-11-30 — ICMP TIMESTAMP (pkexec) + SERVICE CVE DETECTION (6.12.15)
+
+1. External → ICMP Timestamp check (externals.py run_externals_icmp_timestamp)
+   never worked from the GUI: it used `sudo -n hping3`, which fails silently
+   because the console has no stdin for a password, so even plainly-affected
+   hosts reported "No hosts disclosed". Rewritten to run the whole hping3
+   loop ONCE as root through the best escalation available — already-root,
+   then passwordless sudo, then pkexec (a graphical password dialog, the only
+   way to authenticate from a GUI with no terminal). Detection matches the
+   proven manual command `hping3 --icmp --icmptype 13 -c 3 <ip>`: an
+   "ICMP timestamp:" reply line IS the disclosure (CVE-1999-0524). Verified
+   against the user's captured sample.
+
+2. NEW modules/service_cve.py — a known-vulnerable service/version knowledge
+   base. port_risk.py rates EXPOSURE only; this rates the SOFTWARE VERSION.
+   Data-driven VulnEntry table (product regex + version predicate + CVEs +
+   severity + why), covering MikroTik RouterOS (the reported case:
+   8291/winbox RouterOS 6.45.8 → CRITICAL, CVE-2018-14847/3943/2023-30799),
+   vsftpd 2.3.4, ProFTPD 1.3.5, Apache 2.4.49/50, Samba SambaCry, Exim
+   <4.92, IIS 6.0, OpenSSH <7.7 enum, PHP-CGI, OpenSSL Heartbleed. Adding a
+   service is one VulnEntry.
+   Wired into core/output.py on_command_finished via
+   _summarize_nmap_cves_if_applicable: after any nmap run (not -sn sweeps) it
+   reads the -oN output, matches the table and prints a severity-tagged
+   "KNOWN-VULNERABLE SERVICE VERSIONS" block the console colours — so an
+   unpatched version is flagged by Command Bridge itself, not left green for
+   Nessus to catch.
+
+   Tests: tests/test_service_cve.py (22 passing). GUI smoke 377, verify OK.
 
 ## 2026-11-27 — ACTIVE-SCAN INJECTION: KILL REFLECTION FALSE POSITIVES (6.12.14)
 
