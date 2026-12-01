@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""JS Investigator knowledge base — detection, version ranges, investigation.
+
+The engine is only as good as these three things being right: recognising a
+library + version, mapping a version to the correct CVEs, and the pattern grep
+that decides whether a CVE's vulnerable usage is actually present.
+"""
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from command_bridge.modules import js_vuln_db as db   # noqa: E402
+
+PASS = FAIL = 0
+
+
+def check(label, got, want=True):
+    global PASS, FAIL
+    if got == want:
+        PASS += 1
+        print(f"  \033[32m✓\033[0m {label}")
+    else:
+        FAIL += 1
+        print(f"  \033[31m✗\033[0m {label}  (got {got!r}, wanted {want!r})")
+
+
+def main():
+    print("\n\033[1mLibrary + version detection\033[0m")
+    check("jQuery from source banner",
+          db.detect("x.js", "/*! jQuery JavaScript Library v3.3.1"),
+          [("jquery", "3.3.1")])
+    check("jQuery from the filename",
+          db.detect("https://cdn/jquery-1.8.3.min.js", "x"),
+          [("jquery", "1.8.3")])
+    check("Bootstrap banner",
+          db.detect("b.js", "/*! Bootstrap v3.3.7 (https://…)"),
+          [("bootstrap", "3.3.7")])
+    check("lodash VERSION",
+          db.detect("l.js", "lodash lodash.min.js; VERSION = '4.17.10'"),
+          [("lodash", "4.17.10")])
+    check("a non-library file detects nothing",
+          db.detect("app.js", "function hello(){ return 42; }"), [])
+
+    print("\n\033[1mVersion-range → CVE mapping\033[0m")
+    def cves(lib, ver):
+        return {c for v in db.bundled_vulns(lib, ver) for c in v["cves"]}
+    check("jQuery 1.8.3 is affected by the <1.9 selector XSS",
+          "CVE-2012-6708" in cves("jquery", "1.8.3"))
+    check("jQuery 3.3.1 → prototype pollution + htmlPrefilter",
+          {"CVE-2019-11358", "CVE-2020-11022"} <= cves("jquery", "3.3.1"))
+    check("jQuery 3.5.1 (patched) has no bundled CVEs",
+          cves("jquery", "3.5.1"), set())
+    check("lodash 4.17.10 → prototype pollution (high)",
+          "CVE-2019-10744" in cves("lodash", "4.17.10"))
+    check("lodash 4.17.21 (patched) is clean",
+          cves("lodash", "4.17.21"), set())
+    check("bootstrap 3.3.7 → data-* XSS",
+          "CVE-2018-14041" in cves("bootstrap", "3.3.7"))
+    check("an at_or_above bound excludes older majors",
+          cves("bootstrap", "3.3.7").isdisjoint({"CVE-2019-8331"}))
+
+    print("\n\033[1mInvestigation: is the vulnerable usage present?\033[0m")
+    vulnerable_app = ("function f(){ $(location.hash); "
+                      "_.merge(target, JSON.parse(userInput)); "
+                      "$.extend(true, {}, cfg); }")
+    safe_app = "function f(){ var x = $('#static-id'); return x.length; }"
+
+    v1, e1 = db.investigate("jquery-selector-xss", vulnerable_app)
+    check("selector XSS is LIKELY when $(location.hash) is present", v1, "likely")
+    check("   with an evidence snippet", bool(e1))
+    v2, _ = db.investigate("jquery-selector-xss", safe_app)
+    check("   and NOT observed when only a static selector is used",
+          v2, "not_observed")
+    check("lodash prototype pollution is likely on _.merge(user)",
+          db.investigate("lodash-proto", vulnerable_app)[0], "likely")
+    check("jQuery $.extend(true,…) prototype pollution is likely",
+          db.investigate("jquery-extend-proto", vulnerable_app)[0], "likely")
+    check("htmlPrefilter XSS is not observed here",
+          db.investigate("jquery-htmlprefilter-xss", vulnerable_app)[0],
+          "not_observed")
+    check("a vuln with no pattern set returns 'manual'",
+          db.investigate(None, vulnerable_app)[0], "manual")
+
+    print("\n\033[1mOSV plumbing (no network needed)\033[0m")
+    check("every bundled library maps to an OSV package name",
+          all(lib in db.OSV_PACKAGE for lib in db.DETECTORS))
+    check("osv_query degrades to [] when offline (no raise)",
+          isinstance(db.osv_query("jquery", "1.8.3", timeout=1), list))
+    check("the UI autocomplete list is non-empty", len(db.library_names()) > 10)
+
+    print(f"\n{PASS} passed, {FAIL} failed")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

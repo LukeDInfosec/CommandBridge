@@ -106,6 +106,43 @@ def main():
     check("an empty (all-versions) range matches nothing from a banner",
           cc.match("v", "p", "1.2.3", wide), [])
 
+    print("\n\033[1mIncremental merge adds and updates, never removes\033[0m")
+    store = {}
+    counters = {"added": 0, "updated": 0}
+    rec = lambda sev: {"cve": "CVE-A", "severity": sev,
+                       "ranges": [{"end_excl": "2.0"}]}
+    cc._merge_cve(store, "v:p", "CVE-A", rec("HIGH"), counters)
+    cc._merge_cve(store, "v:p", "CVE-A", rec("HIGH"), counters)      # identical
+    cc._merge_cve(store, "v:p", "CVE-A", rec("CRITICAL"), counters)  # changed
+    cc._merge_cve(store, "v:p", "CVE-B",
+                  {"cve": "CVE-B", "severity": "LOW", "ranges": []}, counters)
+    check("two distinct CVEs were added", counters["added"], 2)
+    check("   an identical re-merge is not counted as a change",
+          counters["updated"], 1)
+    check("   an existing CVE is updated in place",
+          store["v:p"]["CVE-A"]["severity"], "CRITICAL")
+    check("   and nothing is ever removed",
+          sorted(store["v:p"].keys()), ["CVE-A", "CVE-B"])
+
+    check("a modified CVE maps to the right tracked product",
+          cc._cve_tracked_keys({"configurations": [{"nodes": [{"cpeMatch": [
+              {"criteria": "cpe:2.3:a:nginx:nginx:1.20.1:*:*:*:*:*:*:*"},
+              {"criteria": "cpe:2.3:o:linux:linux_kernel:5:*:*:*:*:*:*:*"},
+          ]}]}]}), {"nginx:nginx"})
+
+    print("\n\033[1mBackward compatibility with old list-format caches\033[0m")
+    old = {"v:p": [{"cve": "CVE-OLD", "severity": "HIGH",
+                    "ranges": [{"exact": "1.0"}]}]}
+    cc2 = {"added": 0, "updated": 0}
+    cc._merge_cve(old, "v:p", "CVE-NEW",
+                  {"cve": "CVE-NEW", "severity": "LOW",
+                   "ranges": [{"exact": "2.0"}]}, cc2)
+    check("an old list bucket keeps its CVE and gains the new one",
+          sorted(old["v:p"].keys()), ["CVE-NEW", "CVE-OLD"])
+    check("match() reads a new dict-format cache",
+          "CVE-OLD" in {h["cve"] for h in cc.match(
+              "v", "p", "1.0", {"updated": 1, "products": old})})
+
     print("\n\033[1mCache load/save round-trips\033[0m")
     tmp = Path(tempfile.mkdtemp()) / "cve_catalog.json"
     cc.CATALOGUE = tmp

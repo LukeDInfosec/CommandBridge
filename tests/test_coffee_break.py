@@ -599,7 +599,7 @@ def main():
               "wildcard_certificate")
         check("   titled the way the house words it",
               cb_issues.ISSUES["wildcard_certificate"]["title"],
-              "Wildcard certificate in use")
+              "Wildcard SSL Certificate In Use")
         # The scanner telling us ITS scan failed is not a finding about
         # the client. These were going into the findings list.
         for line in (
@@ -1035,18 +1035,14 @@ def main():
                      if f.key == "obsolete_protocol"}
         check("each obsolete protocol is its own finding",
               sorted(protocols), ["sslv3", "tls1", "tls1_1"])
-        check("SSLv3 is named in the title",
-              "SSLv3" in protocols["sslv3"].title)
-        check("   and rated High, because it is a broken protocol",
-              protocols["sslv3"].severity, "HIGH")
-        check("   and said to be broken, not merely deprecated",
-              "broken" in protocols["sslv3"].title.lower())
-        check("TLS 1.0 is named in its own title",
-              "TLS 1.0" in protocols["tls1"].title)
+        check("SSLv3 carries its canonical report title",
+              protocols["sslv3"].title, "SSL Version 3 Detection")
+        check("   and rated Medium per the report taxonomy",
+              protocols["sslv3"].severity, "MEDIUM")
+        check("TLS 1.0 carries the canonical TLS 1.0/1.1 title",
+              protocols["tls1"].title, "TLS Version 1.0 / 1.1 Detection")
         check("   and rated Medium, because it is deprecated not broken",
               protocols["tls1"].severity, "MEDIUM")
-        check("   and says deprecated", "deprecated" in
-              protocols["tls1"].title.lower())
         check("SSLv3 and TLS 1.0 are never merged into one row",
               protocols["sslv3"] is protocols["tls1"], False)
         check("each carries its own scanner line as evidence",
@@ -1148,7 +1144,8 @@ def main():
               any(f.variant == "tls1" for f in ciphers._cb_findings))
         tls10 = next(f for f in ciphers._cb_findings if f.variant == "tls1")
         check("   rated Medium", tls10.severity, "MEDIUM")
-        check("   named in its title", "TLS 1.0" in tls10.title)
+        check("   named in its title",
+              tls10.title, "TLS Version 1.0 / 1.1 Detection")
         check("   and Confirmed, because it was negotiated",
               tls10.status_label, "Confirmed")
         check("TLS 1.2 is not reported as obsolete",
@@ -1353,9 +1350,10 @@ def main():
         recovered = {f.key: f for f in console._cb_findings}
         check("the stage now produces findings with no JSON at all",
               len(console._cb_findings) >= 4)
-        check("including SSLv3, rated High",
-              any(f.key == "obsolete_protocol" and f.severity == "HIGH"
-                  and "SSLv3" in f.title for f in console._cb_findings))
+        check("including SSLv3, rated Medium per the report taxonomy",
+              any(f.key == "obsolete_protocol" and f.severity == "MEDIUM"
+                  and f.title == "SSL Version 3 Detection"
+                  for f in console._cb_findings))
         for key in ("sweet32", "beast", "lucky13", "poodle"):
             check(f"   and {key}", key in recovered)
 
@@ -1379,14 +1377,15 @@ def main():
         # deprecated protocols are MEDIUM, and the report has to be
         # consistent whichever tool happened to notice.
         from command_bridge.modules.cb_issues import severity_for, TOOL_RATED
-        check("Lucky 13 is Low", cb_issues.ISSUES["lucky13"]["severity"],
-              "LOW")
+        check("Lucky13 is Medium", cb_issues.ISSUES["lucky13"]["severity"],
+              "MEDIUM")
         check("deprecated protocols are Medium",
               cb_issues.ISSUES["obsolete_protocol"]["severity"], "MEDIUM")
-        # The one place the protocol version, not the tool, decides.
-        check("but SSLv2 and SSLv3 are rated High by version",
+        # The one place the protocol version, not the tool, decides. SSLv2
+        # stays High; SSLv3 is Medium under the report taxonomy.
+        check("but SSLv2 is rated High and SSLv3 Medium by version",
               [cb_issues.OBSOLETE_PROTOCOL_SEVERITY[v]
-               for v in ("sslv2", "sslv3")], ["HIGH", "HIGH"])
+               for v in ("sslv2", "sslv3")], ["HIGH", "MEDIUM"])
         check("while TLS 1.0 and 1.1 stay Medium",
               [cb_issues.OBSOLETE_PROTOCOL_SEVERITY[v]
                for v in ("tls1", "tls1_1")], ["MEDIUM", "MEDIUM"])
@@ -1420,7 +1419,7 @@ def main():
         scored = {f.key: f.severity for f in engine._cb_findings}
         check("SSLv3 rated high by testssl is reported Medium",
               scored.get("obsolete_protocol"), "MEDIUM")
-        check("Lucky 13 is reported Low", scored.get("lucky13"), "LOW")
+        check("Lucky13 is reported Medium", scored.get("lucky13"), "MEDIUM")
         check("RC4 rated high by testssl is reported Medium",
               scored.get("rc4"), "MEDIUM")
 
@@ -1492,8 +1491,8 @@ def main():
         stage = {"key": "testssl", "artefact_file": str(json_path)}
         produced = engine._cb_parse_testssl(stage, "")
         titles = [f.title for f in engine._cb_findings]
-        check("CBC ciphers are reported as Lucky 13",
-              any(t.startswith("Lucky 13") for t in titles))
+        check("CBC ciphers are reported as Lucky13",
+              any(t.startswith("Lucky13") for t in titles))
         check("the title is not cut off mid-word",
               all(not t.endswith(("…", " ")) for t in titles))
         check("the printed ciphers are the proof",
@@ -1517,9 +1516,9 @@ def main():
         check("the console fallback still works when there is no JSON",
               engine._cb_parse_testssl({"key": "testssl"}, text), 1)
         check("and it is the named issue",
-              engine._cb_findings[0].title.startswith("Heartbleed"))
+              engine._cb_findings[0].title, "OpenSSL Heartbleed")
         check("at the library's severity",
-              engine._cb_findings[0].severity, "CRITICAL")
+              engine._cb_findings[0].severity, "HIGH")
 
         print("\n\033[1mConsolidation\033[0m")
         engine = Engine(base)
