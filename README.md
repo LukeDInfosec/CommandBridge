@@ -20,6 +20,7 @@ nmap (service, all ports, UDP) → testssl → HTTP and security headers → Nik
 → nuclei → JavaScript → unvalidated redirects → WordPress → SmartFuzz
 → parameter discovery → path traversal → 403 bypass
 ```
+<img width="1222" height="1065" alt="image" src="https://github.com/user-attachments/assets/145b8f77-b97c-40c1-b9fb-aa3a428719f6" />
 
 The handovers are the point. The headers stage decides whether the WordPress
 scan runs at all. SmartFuzz banks every endpoint that answered 401 or 403 and
