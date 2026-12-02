@@ -819,12 +819,21 @@ class CoffeeBreakTabMixin:
         item.setData(0, Qt.ItemDataRole.UserRole,
                      SEV_ORDER.get(group.worst_severity, 0))
 
+    #: Findings that sort just above others of the same severity — a half-step
+    #: rank bump that does NOT change the displayed rating. Missing HSTS is a
+    #: Medium, but the most serious of the response-header findings, so it sits
+    #: above the Missing HTTP Security Headers group (also Medium) rather than
+    #: below it, while still reading "MEDIUM".
+    _CB_RANK_BOOST = {"hsts_missing"}
+
     def _cb_dress_finding(self, item, finding, index):
         """A child row: exactly what the table row used to be."""
         item.setData(0, Qt.ItemDataRole.UserRole + 1, index)
         item.setText(0, finding.severity)
-        item.setData(0, Qt.ItemDataRole.UserRole,
-                     SEV_ORDER.get(finding.severity, 0))
+        rank = SEV_ORDER.get(finding.severity, 0)
+        if getattr(finding, "key", "") in self._CB_RANK_BOOST:
+            rank += 0.5        # above same-severity rows/groups, same label
+        item.setData(0, Qt.ItemDataRole.UserRole, rank)
         item.setForeground(0, QtGui.QColor(
             SEV_COLOURS.get(finding.severity, "#8b9bb4")))
         severity_font = QtGui.QFont(item.font(0))
