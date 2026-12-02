@@ -681,15 +681,46 @@ def probe_headers(context, report):
     return findings, artefacts
 
 
+#: The off-site host every redirect probe tries to reach. A real open
+#: redirect sends the browser HERE; if the Location stays on the target's
+#: own host it is not a finding, however the payload is echoed back.
+REDIRECT_CANARY_HOST = "evalian.co.uk"
+
+
+def _redirects_offsite(location, base, canary_host):
+    """True only when `location` actually redirects to the canary host.
+
+    The old check was ``canary in location`` — a substring test. A same-site
+    308 (Next.js adds/strips a trailing slash) whose Location echoes the whole
+    request URL back, query string and all, contains the canary in its QUERY
+    and was reported as an open redirect though the browser never leaves the
+    site. So resolve the Location against the request URL and compare the
+    HOST the browser would navigate to.
+    """
+    loc = (location or "").strip()
+    if not loc:
+        return False
+    # Scheme-relative ("//evil") and backslash tricks ("/\evil", "https:/\evil")
+    # all send a browser off-site; normalise the backslashes the way a browser
+    # does before resolving.
+    resolved = urllib.parse.urljoin(base, loc.replace("\\", "/"))
+    host = (urllib.parse.urlparse(resolved).hostname or "").lower()
+    canary_host = canary_host.lower()
+    # Only the authority matters: the canary appearing in the path or query of
+    # a same-host redirect is not an open redirect.
+    return host == canary_host or host.endswith("." + canary_host)
+
+
 def probe_redirects(context, report):
-    """Unvalidated redirects, without following anything."""
+    """Unvalidated redirects — reported ONLY when the server actually sends
+    the browser to the off-site canary host, never on a bare 3xx."""
     session = _session(context)
     base = context["url"]
-    canary = "https://cb-canary.example"
+    canary = f"https://{REDIRECT_CANARY_HOST}"
     params = ("next", "url", "redirect", "redirect_uri", "return", "returnUrl",
               "return_to", "continue", "dest", "destination", "target", "r", "u")
-    payloads = (canary, "//cb-canary.example", "/\\cb-canary.example",
-                "https:/\\cb-canary.example")
+    payloads = (canary, f"//{REDIRECT_CANARY_HOST}",
+                f"/\\{REDIRECT_CANARY_HOST}", f"https:/\\{REDIRECT_CANARY_HOST}")
     findings = []
     tried = 0
     for param in params:
@@ -703,12 +734,30 @@ def probe_redirects(context, report):
             except Exception:
                 continue
             location = response.headers.get("Location", "")
-            if 300 <= response.status_code < 400 and "cb-canary.example" in location:
-                findings.append(_finding_from(
+            # A confirmed open redirect: a 3xx AND a Location whose host is the
+            # off-site canary. A 3xx that stays on the target's own host — the
+            # common same-site normalisation 301/308 — is not reported.
+            if 300 <= response.status_code < 400 \
+                    and _redirects_offsite(location, probe,
+                                           REDIRECT_CANARY_HOST):
+                observed = (f"GET {probe}\n"
+                            f"HTTP {response.status_code}\n"
+                            f"Location: {location}")
+                finding = _finding_from(
                     "open_redirect", probe, stage="redirect",
                     title=f"Open redirection via '{param}'",
-                    evidence=f"HTTP {response.status_code}\n"
-                             f"Location: {location}"))
+                    observed=observed,
+                    evidence=f"Request:  {probe}\n"
+                             f"Response: HTTP {response.status_code}\n"
+                             f"Location: {location}\n"
+                             f"→ the browser is sent off-site to "
+                             f"{REDIRECT_CANARY_HOST}, which the '{param}' "
+                             f"parameter controls.")
+                # The off-site redirect was observed directly, not inferred
+                # from a signature — report it as confirmed.
+                finding.status_label = "Confirmed"
+                finding.state = cb_evidence.CONFIRMED
+                findings.append(finding)
                 break          # one proof per parameter is enough
     report(f"tried {tried} redirect probes")
     return findings, {"redirect_params_tested": tried}
@@ -2868,6 +2917,7 @@ class CoffeeBreakMixin:
             if len(bucket["lines"]) > 14:
                 evidence += f"\n… and {len(bucket['lines']) - 14} more"
 
+
             # A CBC finding whose whole proof is testssl's sentence
             # ("LUCKY13: potentially vulnerable, uses obsolete TLS CBC
             # ciphers") cannot be written up: the report has to name the
@@ -3606,22 +3656,32 @@ class CoffeeBreakMixin:
             return "\n".join(lines)
 
         if key == "weak_cipher":
+            # Evidence names ONLY the genuinely-weak suites (NULL / EXPORT /
+            # anonymous / RC4 / DES / 3DES / MD5 / sub-128-bit) and why each is
+            # weak — never every accepted cipher. CBC is Lucky13 (Low) and has
+            # its own finding, so it is not listed here. If nothing is actually
+            # weak, "" is returned and the finding is dropped by the caller.
+            from command_bridge.modules import cipher_properties as cprops
             protocols = data.get("protocols") or {}
-            if not protocols:
+            flat = []
+            for suites in protocols.values():
+                for s in suites:
+                    flat.append((s["name"], s.get("bits") or 0))
+            parsed = cprops.parse_all(flat)
+            weak = [s for s in parsed
+                    if set(s.weaknesses) & cprops.SEVERE]
+            if not weak:
                 return ""
-            lines = [f"Cipher suites accepted by {host}:{port}:"]
-            for version in ("SSL 2.0", "SSL 3.0", "TLS 1.0", "TLS 1.1",
-                            "TLS 1.2", "TLS 1.3"):
-                suites = protocols.get(version) or []
-                if not suites:
-                    continue
-                lines.append(f"  {version}")
-                for suite in suites[:12]:
-                    bits = suite.get("bits")
-                    lines.append(f"      {suite['name']}"
-                                 + (f"  {bits}" if bits else ""))
-                if len(suites) > 12:
-                    lines.append(f"      … and {len(suites) - 12} more")
+            by_weakness = {}
+            for s in weak:
+                for w in s.weaknesses:
+                    if w in cprops.SEVERE:
+                        by_weakness.setdefault(w, []).append(s)
+            lines = [f"{len(weak)} weak cipher suite(s) accepted by "
+                     f"{host}:{port}:"]
+            for w in sorted(by_weakness):
+                lines.append(f"\n  {cprops.REASONS.get(w, w)}")
+                lines.append(cprops.listing(by_weakness[w], indent="    "))
             return "\n".join(lines)
         return ""
 

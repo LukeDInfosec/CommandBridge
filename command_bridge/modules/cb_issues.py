@@ -474,7 +474,11 @@ ISSUES = {
         "clean.",
         "CWE-693"),
     "hsts_missing": _issue(
-        "MEDIUM", "Strict-Transport-Security is missing",
+        # HIGH: without HSTS a path attacker strips the HTTP→HTTPS redirect
+        # (sslstrip) and downgrades the whole session — a transport weakness,
+        # worse than the defence-in-depth header findings it sits beside, and
+        # it ranks above the Missing HTTP Security Headers group accordingly.
+        "HIGH", "Strict-Transport-Security is missing",
         "A browser that has never seen the HTTPS site will try HTTP first, "
         "which is where an attacker on the path strips the redirect.",
         "Send 'max-age=31536000; includeSubDomains' over HTTPS, and consider "
@@ -1248,7 +1252,14 @@ _TESTSSL_IDS = (
     (r"^cert_(commonName|subjectAltName|hostname)", "cert_hostname"),
     (r"^cert_signatureAlgorithm", "cert_weak_signature"),
     (r"^cert_keySize", "cert_weak_key"),
-    (r"^(cipherlist_|cipher_negotiated|std_)", "weak_cipher"),
+    # Only the genuinely-weak cipher lists map to the weak-cipher finding.
+    # testssl's "AVERAGE" list is CBC/SHA suites (that is the Lucky13 Low
+    # finding, not a Medium weak-cipher one), and STRONG/HIGH/AEAD are fine —
+    # mapping a bare `cipherlist_`/`std_` turned a server offering only
+    # AES-CBC/GCM into a Medium "weak ciphers" false positive. cipher_negotiated
+    # is the suite in use, not a weakness, so it is not a finding at all.
+    (r"^(cipherlist|std)_(null|anull|aNULL|NULL|exp|export|low|des|rc4|"
+     r"3des|idea|weak|56|64)", "weak_cipher"),
 )
 
 #: What the finding text says, when the id is not enough. testssl reuses a

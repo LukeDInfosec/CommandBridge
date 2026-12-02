@@ -43,6 +43,10 @@ MAX_JS_BYTES = 3_000_000
 # on the total kept in memory at once.
 INVESTIGATE_SLICE_PER_FILE = 600_000      # bytes of each JS file kept to grep
 INVESTIGATE_TOTAL_BUDGET = 12_000_000     # bytes of app JS kept in total
+# Library banners and version markers sit near the top of a file, so detection
+# runs over a smaller slice than the investigation grep — this keeps total
+# detection time low on a site with many large chunks.
+DETECT_SLICE_PER_FILE = 300_000
 
 
 class _InvestigatorWorker(QObject):
@@ -147,7 +151,7 @@ class _InvestigatorWorker(QObject):
                     # over a multi-MB minified chunk risks pathological
                     # backtracking.
                     for lib, ver in db.detect(
-                            url, body[:INVESTIGATE_SLICE_PER_FILE]):
+                            url, body[:DETECT_SLICE_PER_FILE]):
                         detected.setdefault(lib, set()).add(ver)
                         where.setdefault((lib, ver), url)
                 except Exception:
@@ -192,6 +196,16 @@ class _InvestigatorWorker(QObject):
 
     def _assess(self, library, version, url, app_js):
         """Merge bundled + OSV vulns for a library version and investigate each."""
+        # A presence-only detection (Next.js, Nuxt, SvelteKit, Remix …) has no
+        # version from the client bundle, so there is nothing to look a CVE up
+        # against. Report the framework as detected and say so, rather than
+        # pretending it is clean.
+        if not version:
+            return {"library": library, "version": "", "url": url,
+                    "vulns": [],
+                    "note": "framework detected; version is not exposed in the "
+                            "client bundle, so no CVE lookup was performed — "
+                            "confirm the version from the server/package files."}
         vulns = {}
         for v in db.bundled_vulns(library, version):
             cid = v["cves"][0] if v["cves"] else v["summary"][:20]
@@ -291,9 +305,13 @@ class JsInvestigatorMixin:
                 "MEDIUM": "[MEDIUM]", "LOW": "[LOW]", "": "[MEDIUM]"}
         total_vulns = likely = 0
         for lib in libs:
+            version_text = lib["version"] or "(version not determined)"
             self.console.append_ansi(
-                f"\n{'─' * 70}\n[*] {lib['library']} {lib['version']}\n"
+                f"\n{'─' * 70}\n[*] {lib['library']} {version_text}\n"
                 f"    {lib['url']}\n")
+            if lib.get("note"):
+                self.console.append_ansi(f"    [REVIEW]  {lib['note']}\n")
+                continue
             if not lib["vulns"]:
                 self.console.append_ansi("    [✔] No known CVEs for this "
                                          "version.\n")

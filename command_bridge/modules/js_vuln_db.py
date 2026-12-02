@@ -66,6 +66,13 @@ def in_range(version: str, below=None, at_or_above=None, exact=None) -> bool:
 
 _V = r"(\d+\.\d+(?:\.\d+)?)"
 
+# A BOUNDED gap. Minified bundles are one line with no newlines, so an
+# unbounded lazy gap (".*?" / "[^\n]*?") expands across the whole multi-MB
+# line and backtracks catastrophically for every anchor occurrence — that was
+# the JS Investigator freeze-then-crash on Next.js. A small fixed bound makes
+# every detector run in time linear in the file size, so it can never hang.
+_GAP = r"[^\n]{0,120}?"
+
 DETECTORS = {
     "jquery": [
         ("content", r"jQuery JavaScript Library v" + _V),
@@ -74,11 +81,11 @@ DETECTORS = {
         ("content", r"jquery\.fn\.jquery\s*=\s*[\"']" + _V),
     ],
     "jquery-ui": [
-        ("content", r"jQuery UI[^\n]*?v?" + _V),
+        ("content", r"jQuery UI" + _GAP + r"v?" + _V),
         ("uri", r"jquery-ui[.-]" + _V),
     ],
     "jquery-migrate": [
-        ("content", r"jQuery Migrate[^\n]*?v?" + _V),
+        ("content", r"jQuery Migrate" + _GAP + r"v?" + _V),
         ("uri", r"jquery-migrate[.-]" + _V),
     ],
     "bootstrap": [
@@ -87,11 +94,12 @@ DETECTORS = {
     ],
     "angularjs": [
         ("content", r"AngularJS v" + _V),
-        ("content", r"angular.*?\.version[^\n]{0,40}?full[\"']?\s*:\s*[\"']" + _V),
+        ("content", r"angular" + _GAP + r"\.version" + _GAP
+         + r"full[\"']?\s*:\s*[\"']" + _V),
         ("uri", r"angular[.-]" + _V),
     ],
     "angular": [
-        ("uri", r"@angular/core.*?" + _V),
+        ("uri", r"@angular/core" + _GAP + _V),
     ],
     "react": [
         ("content", r"React\.version\s*=\s*[\"']" + _V),
@@ -107,20 +115,20 @@ DETECTORS = {
         ("uri", r"vue[.-]" + _V),
     ],
     "lodash": [
-        ("content", r"lodash[^\n]*?VERSION\s*=\s*[\"']" + _V),
-        ("content", r"/\*\*\s*@license\s*Lodash[^\n]*?" + _V),
+        ("content", r"lodash" + _GAP + r"VERSION\s*=\s*[\"']" + _V),
+        ("content", r"@license\s*Lodash" + _GAP + _V),
         ("uri", r"lodash[.-]" + _V),
     ],
     "underscore": [
-        ("content", r"underscore[^\n]*?VERSION\s*=\s*[\"']" + _V),
+        ("content", r"underscore" + _GAP + r"VERSION\s*=\s*[\"']" + _V),
         ("uri", r"underscore[.-]" + _V),
     ],
     "handlebars": [
-        ("content", r"Handlebars[^\n]*?VERSION\s*=\s*[\"']" + _V),
+        ("content", r"Handlebars" + _GAP + r"VERSION\s*=\s*[\"']" + _V),
         ("uri", r"handlebars[.-]" + _V),
     ],
     "moment": [
-        ("content", r"//!\s*moment\.js[^\n]*?" + _V),
+        ("content", r"//!\s*moment\.js" + _GAP + _V),
         ("content", r"moment\.version\s*=\s*[\"']" + _V),
         ("uri", r"moment[.-]" + _V),
     ],
@@ -172,6 +180,80 @@ DETECTORS = {
         ("content", r"Chart\.js v" + _V),
         ("uri", r"chart[.-]" + _V),
     ],
+
+    # ── modern frameworks / build outputs ────────────────────────────────
+    # Several of these do not expose their version in the client bundle
+    # (Next.js, Nuxt, SvelteKit, Remix). They are presence-only detectors:
+    # the regex has no capture group, so detect() reports the framework with
+    # an unknown version. That still puts them in the dropdown and tells the
+    # tester the framework is in use, even when no CVE lookup is possible.
+    "next.js": [
+        ("uri", r"/_next/static/"),
+        ("content", r"__NEXT_DATA__"),
+        ("content", r"__next_f\b"),
+        ("uri", r"/_next/"),
+    ],
+    "nuxt": [
+        ("uri", r"/_nuxt/"),
+        ("content", r"__NUXT__"),
+    ],
+    "remix": [
+        ("content", r"__remixContext"),
+        ("content", r"__remixManifest"),
+    ],
+    "svelte": [
+        ("content", r"SvelteComponent"),
+        ("uri", r"/_app/immutable/"),
+        ("uri", r"svelte[.-]" + _V),
+    ],
+    "preact": [
+        ("content", r"preact" + _GAP + r"version[\"']?\s*[:=]\s*[\"']" + _V),
+        ("uri", r"preact[.-]" + _V),
+    ],
+    "alpinejs": [
+        ("content", r"Alpine\.version\s*=\s*[\"']" + _V),
+        ("uri", r"alpine(?:js)?[.-]" + _V),
+    ],
+    "gsap": [
+        ("content", r"GreenSock" + _GAP + _V),
+        ("content", r"gsap[^\n]{0,20}version\s*:\s*[\"']" + _V),
+        ("uri", r"gsap[.-]" + _V),
+    ],
+    "three.js": [
+        ("content", r"REVISION\s*=\s*[\"']" + r"(\d+(?:\.\d+)?)"),
+        ("uri", r"three[.-]r?" + _V),
+    ],
+    "dayjs": [
+        ("uri", r"dayjs[.-]" + _V),
+    ],
+    "popper": [
+        ("uri", r"popper[.-]" + _V),
+    ],
+    "datatables": [
+        ("content", r"DataTables\s+" + _V),
+        ("uri", r"(?:jquery\.)?dataTables[.-]" + _V),
+    ],
+    "highcharts": [
+        ("content", r"Highcharts[^\n]{0,20}version\s*:\s*[\"']" + _V),
+        ("uri", r"highcharts[.-]" + _V),
+    ],
+    "leaflet": [
+        ("content", r"Leaflet[^\n]{0,20}version\s*[:=]\s*[\"']" + _V),
+        ("uri", r"leaflet[.-]" + _V),
+    ],
+    "video.js": [
+        ("content", r"video\.js\s+" + _V),
+        ("uri", r"video[.-]?js[.-]" + _V),
+    ],
+    "core-js": [
+        ("uri", r"core-js[.-]" + _V),
+    ],
+    "redux": [
+        ("uri", r"redux[.-]" + _V),
+    ],
+    "rxjs": [
+        ("uri", r"rxjs[.-]" + _V),
+    ],
 }
 
 #: Which npm package name each library maps to, for the OSV.dev lookup.
@@ -186,6 +268,15 @@ OSV_PACKAGE = {
     "d3": "d3", "ckeditor": "ckeditor4", "tinymce": "tinymce",
     "mootools": "mootools", "prototype": "prototype",
     "select2": "select2", "swiper": "swiper", "chart.js": "chart.js",
+    # Modern frameworks. The presence-only ones (next.js, nuxt, remix,
+    # svelte) still map to their npm package so a version-bearing hit, if one
+    # ever turns up, can be looked up; a version-less hit skips the lookup.
+    "next.js": "next", "nuxt": "nuxt", "remix": "@remix-run/react",
+    "svelte": "svelte", "preact": "preact", "alpinejs": "alpinejs",
+    "gsap": "gsap", "three.js": "three", "dayjs": "dayjs",
+    "popper": "@popperjs/core", "datatables": "datatables.net",
+    "highcharts": "highcharts", "leaflet": "leaflet", "video.js": "video.js",
+    "core-js": "core-js", "redux": "redux", "rxjs": "rxjs",
 }
 
 
@@ -392,7 +483,11 @@ def detect(url: str, content: str):
             hay = content if where == "content" else url
             m = re.search(pattern, hay, re.I)
             if m:
-                found[library] = m.group(1)
+                # A presence-only detector (no capture group) reports the
+                # library with no version — e.g. Next.js, whose version is
+                # not exposed in the client bundle. Downstream skips the CVE
+                # lookup for a version-less hit but still surfaces the library.
+                found[library] = m.group(1) if m.re.groups else ""
                 break
     return list(found.items())
 
