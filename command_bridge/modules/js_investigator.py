@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from urllib.parse import urlparse, urljoin
 
-from PyQt6.QtCore import QObject, QThread, pyqtSignal
+from PyQt6.QtCore import QObject, QThread, Qt, pyqtSignal
 from PyQt6.QtWidgets import QMessageBox
 
 from command_bridge.modules import js_vuln_db as db
@@ -276,20 +276,43 @@ class JsInvestigatorMixin:
         thread = QThread()
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.progress.connect(lambda m: self.console.append_ansi(m))
-        worker.finished.connect(self._on_js_investigator_done)
+        # CRITICAL: the progress/finished slots touch GUI widgets, so they MUST
+        # run on the main (GUI) thread. Connecting to a bound method of `self`
+        # (a QObject that lives on the main thread) with an explicit
+        # QueuedConnection guarantees that. The previous code connected
+        # progress to a bare lambda, which has no receiver QObject — PyQt then
+        # used a DIRECT connection and ran console.append_ansi() inside the
+        # worker thread, mutating a QTextEdit off the GUI thread. That is
+        # undefined behaviour and crashed the whole application mid-crawl.
+        queued = Qt.ConnectionType.QueuedConnection
+        worker.progress.connect(self._cb_jsinv_progress, queued)
+        worker.finished.connect(self._on_js_investigator_done, queued)
         worker.finished.connect(thread.quit)
+        # Tear the thread down only once it has actually finished, so the
+        # QThread object is never garbage-collected while still running (a
+        # separate "QThread: Destroyed while thread is still running" abort).
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._cb_jsinv_cleanup)
         self._jsinv_worker, self._jsinv_thread = worker, thread
         thread.start()
 
-    def _on_js_investigator_done(self, result):
+    def _cb_jsinv_progress(self, message):
+        """Worker progress → console, always on the GUI thread."""
         try:
-            self._jsinv_thread.wait(3000)
+            self.console.append_ansi(message)
         except Exception:
             pass
+
+    def _cb_jsinv_cleanup(self):
+        """Drop references once the worker thread has fully finished."""
         self._jsinv_thread = None
         self._jsinv_worker = None
 
+    def _on_js_investigator_done(self, result):
+        # Runs on the GUI thread (queued). Do NOT wait on or null the thread
+        # here — _cb_jsinv_cleanup does that when thread.finished fires, after
+        # the thread has actually stopped.
         if result.get("error"):
             self.console.append_ansi(f"[!] JS investigation failed: "
                                      f"{result['error']}\n")
