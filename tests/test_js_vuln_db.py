@@ -44,6 +44,38 @@ def main():
     check("a non-library file detects nothing",
           db.detect("app.js", "function hello(){ return 42; }"), [])
 
+    print("\n\033[1mNext.js version from the bundle (like Wappalyzer)\033[0m")
+    def nextver(src):
+        d = db.detect_detailed("https://x/_next/static/chunks/main-a.js", src)
+        hit = [h for h in d if h["library"] == "next.js"]
+        return hit[0]["version"] if hit else None
+    check("window.next={…version:\"15.5.28\"…}",
+          nextver('window.next={router:n,emitter:e,version:"15.5.28",'
+                  'appDir:true}'), "15.5.28")
+    check("version before appDir",
+          nextver('x={version:"14.2.3",appDir:!0,router:r}'), "14.2.3")
+    check("appDir before version",
+          nextver('{appDir:true,router:r,version:"13.4.19"}'), "13.4.19")
+    check("presence-only when no version literal is present",
+          nextver("self.__next_f=self.__next_f||[];__next_f.push([1])"), "")
+
+    print("\n\033[1mDetection carries copy-paste proof\033[0m")
+    d = db.detect_detailed("https://site/js/jquery.js",
+                           "/*! jQuery JavaScript Library v3.3.1 | (c) */")
+    jq = [h for h in d if h["library"] == "jquery"][0]
+    check("the proof names the file it was found in",
+          jq["proof_url"], "https://site/js/jquery.js")
+    check("the proof snippet shows the version in context",
+          "3.3.1" in jq["snippet"] and "jQuery" in jq["snippet"])
+    check("a content match is marked as content (strong proof)",
+          jq["where"], "content")
+    uri = db.detect_detailed("https://cdn/bootstrap-3.3.7.min.js", "x")
+    bs = [h for h in uri if h["library"] == "bootstrap"][0]
+    check("a filename-only match records where=uri",
+          bs["where"], "uri")
+    check("detect() stays backward-compatible (pairs only)",
+          db.detect("x.js", "/*! jQuery v3.3.1"), [("jquery", "3.3.1")])
+
     print("\n\033[1mVersion-range → CVE mapping\033[0m")
     def cves(lib, ver):
         return {c for v in db.bundled_vulns(lib, ver) for c in v["cves"]}
