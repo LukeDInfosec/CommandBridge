@@ -59,6 +59,7 @@ def main():
     f = by_key(tf.detect(set(), {
         "TLS_ECDH_anon_WITH_AES_128_CBC_SHA": 128,         # anon + CBC
         "TLS_RSA_EXPORT_WITH_RC4_40_MD5": 40,              # export+RSA+RC4+MD5
+        "TLS_RSA_WITH_AES_128_CBC_SHA": 128,               # sound AES-CBC
         "TLS_RSA_WITH_AES_256_GCM_SHA384": 256,            # static key, strong
         "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256": 128,      # clean, ephemeral
     }))
@@ -68,8 +69,11 @@ def main():
           f.get("freak", {}).get("severity") == tf.HIGH)
     check("RC4 suite → RC4 finding (Medium)",
           f.get("rc4", {}).get("severity") == tf.MEDIUM)
-    check("CBC suite → Lucky13 (Medium)",
-          f.get("lucky13", {}).get("severity") == tf.MEDIUM)
+    check("a sound AES-CBC suite → Lucky13 (Low)",
+          f.get("lucky13", {}).get("severity") == tf.LOW)
+    check("Lucky13 does NOT list a suite already flagged as weak",
+          "TLS_ECDH_anon_WITH_AES_128_CBC_SHA" not in f["lucky13"]["evidence"]
+          and "TLS_RSA_WITH_AES_128_CBC_SHA" in f["lucky13"]["evidence"])
     check("a weak suite present → 'SSL Weak Cipher Suites Supported'",
           f.get("weak_ciphers", {}).get("name")
           == "SSL Weak Cipher Suites Supported")

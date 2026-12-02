@@ -1137,7 +1137,8 @@ def main():
 
     check("two parent groups are drawn", len(parents()), 2)
     tls_parent = parent_for("tls")
-    csp_parent = parent_for("csp")
+    # CSP + Cross-Site Framing are folded into the HTTP Security Headers group.
+    csp_parent = parent_for("headers")
     check("1. the TLS parent holds four children",
           tls_parent.childCount(), 4)
     check("   and says so in its row",
@@ -1166,7 +1167,11 @@ def main():
                   for child in (item.child(i)
                                 for i in range(item.childCount()))))
 
-    check("2. the CSP parent holds three", csp_parent.childCount(), 3)
+    check("2. the HTTP Security Headers parent holds the three CSP/framing "
+          "findings", csp_parent.childCount(), 3)
+    check("   and is named Missing HTTP Security Headers",
+          "Missing HTTP Security Headers — Several Issues Detected"
+          in csp_parent.text(1))
     check("5. the critical injection is a top-level row of its own",
           any(item.data(0, Qt.ItemDataRole.UserRole + 1) is not None
               and item.text(0) == "CRITICAL" for item in top_level()))
@@ -1272,15 +1277,15 @@ def main():
     # 14. the existing conventions still work on grouped rows
     check("14. delete still works on a child",
           True)
-    parent_for("csp").setExpanded(True)
-    victim = parent_for("csp").child(0)
+    parent_for("headers").setExpanded(True)
+    victim = parent_for("headers").child(0)
     window.cb_table.setCurrentItem(victim)
     before_delete = len(window._cb_ui_finding_list)
     window._cb_delete_selected()
     check("    deleting a child removes one finding",
           len(window._cb_ui_finding_list), before_delete - 1)
     check("    and the group shrinks to match",
-          parent_for("csp").childCount(), 2)
+          parent_for("headers").childCount(), 2)
 
 
     print("\n\033[1mSearching inside collapsed groups\033[0m")

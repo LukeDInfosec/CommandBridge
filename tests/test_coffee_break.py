@@ -230,9 +230,13 @@ def main():
         # the only one above medium a header pass should ever produce.
         check("plain HTTP is reported",
               any("Unencrypted" in t for t in titles))
+        # Unencrypted HTTP and missing HSTS are both transport findings rated
+        # above medium (HSTS enables SSL-stripping); nothing ELSE a header pass
+        # produces should exceed medium.
         check("and nothing else exceeds medium",
               max([SEV_ORDER[f.severity] for f in found
-                   if "Unencrypted" not in f.title] or [0]),
+                   if "Unencrypted" not in f.title
+                   and "Strict-Transport-Security" not in f.title] or [0]),
               SEV_ORDER["MEDIUM"])
 
         print("\n\033[1mOpen redirect\033[0m")
@@ -245,6 +249,30 @@ def main():
                   "Location:" in found[0].evidence)
         check("safe redirect parameters are not reported",
               any("'url'" in f.title or "'dest'" in f.title for f in found), False)
+
+        # Regression: a same-site 3xx (e.g. Next.js trailing-slash 308) whose
+        # Location echoes the whole request URL — canary in the QUERY, host
+        # unchanged — must NOT be read as an open redirect. The old substring
+        # check reported it; the host-aware check must not.
+        from command_bridge.modules.coffee_break import _redirects_offsite
+        req = ("https://example.co.uk/?next="
+               "https%3A%2F%2Fevalian.co.uk")
+        check("a same-host 308 that echoes the payload in its query is NOT "
+              "an open redirect",
+              _redirects_offsite(
+                  "https://example.co.uk/?next=https://evalian.co.uk",
+                  req, "evalian.co.uk"), False)
+        check("a Location whose HOST is the canary IS an open redirect",
+              _redirects_offsite("https://evalian.co.uk/", req,
+                                 "evalian.co.uk"), True)
+        check("a scheme-relative //canary is an open redirect",
+              _redirects_offsite("//evalian.co.uk/path", req,
+                                 "evalian.co.uk"), True)
+        check("a backslash trick /\\canary is an open redirect",
+              _redirects_offsite("/\\evalian.co.uk", req, "evalian.co.uk"),
+              True)
+        check("a relative same-site Location is not",
+              _redirects_offsite("/dashboard", req, "evalian.co.uk"), False)
 
         print("\n\033[1mPath traversal\033[0m")
         traversal_context = dict(context, param_urls=[
@@ -1179,10 +1207,10 @@ def main():
         check("   and it NAMES the affected suite, for the report",
               "TLS_RSA_WITH_3DES_EDE_CBC_SHA" in found["sweet32"].summary)
         check("the CBC finding is reported", "lucky13" in found)
-        check("   and lists every CBC suite, not just one",
-              all(name in found["lucky13"].summary for name in
-                  ("TLS_RSA_WITH_3DES_EDE_CBC_SHA",
-                   "TLS_RSA_WITH_AES_128_CBC_SHA")))
+        check("   and lists the sound AES-CBC suite",
+              "TLS_RSA_WITH_AES_128_CBC_SHA" in found["lucky13"].summary)
+        check("   but NOT the 3DES suite, which is reported under Sweet32",
+              "TLS_RSA_WITH_3DES_EDE_CBC_SHA" not in found["lucky13"].summary)
         check("BEAST is reported, because TLS 1.0 is offered too",
               "beast" in found)
         check("   and names its suites as well",
@@ -1377,8 +1405,8 @@ def main():
         # deprecated protocols are MEDIUM, and the report has to be
         # consistent whichever tool happened to notice.
         from command_bridge.modules.cb_issues import severity_for, TOOL_RATED
-        check("Lucky13 is Medium", cb_issues.ISSUES["lucky13"]["severity"],
-              "MEDIUM")
+        check("Lucky13 is Low", cb_issues.ISSUES["lucky13"]["severity"],
+              "LOW")
         check("deprecated protocols are Medium",
               cb_issues.ISSUES["obsolete_protocol"]["severity"], "MEDIUM")
         # The one place the protocol version, not the tool, decides. SSLv2
@@ -1419,7 +1447,7 @@ def main():
         scored = {f.key: f.severity for f in engine._cb_findings}
         check("SSLv3 rated high by testssl is reported Medium",
               scored.get("obsolete_protocol"), "MEDIUM")
-        check("Lucky13 is reported Medium", scored.get("lucky13"), "MEDIUM")
+        check("Lucky13 is reported Low", scored.get("lucky13"), "LOW")
         check("RC4 rated high by testssl is reported Medium",
               scored.get("rc4"), "MEDIUM")
 
@@ -1693,12 +1721,14 @@ def main():
         engine._cb_parse_testssl(
             {"key": "testssl", "artefact_file": str(json_path)}, "")
         titles = [f.title for f in engine._cb_findings]
-        check("a signature algorithm list containing SHA-1 is named",
-              any("signature algorithm" in t.lower() for t in titles))
-        weak = [f for f in engine._cb_findings
-                if f.key == "tls_weak_signature_alg"][0]
-        check("and it explains why SHA-1 matters",
-              "collision" in weak.detail.lower())
+        # "Weak signature algorithms offered for TLS 1.2" is NOT one of the
+        # report's finding titles, so a SHA-1 signature-algorithm list is
+        # deliberately dropped rather than raised.
+        check("a SHA-1 signature algorithm list is NOT reported",
+              any("signature algorithm" in t.lower() for t in titles), False)
+        check("and no tls_weak_signature_alg finding is produced",
+              any(f.key == "tls_weak_signature_alg"
+                  for f in engine._cb_findings), False)
         check("a missing CAA record is Info, not a weakness",
               [f.severity for f in engine._cb_findings
                if f.key == "caa_missing"], ["INFO"])
@@ -1709,6 +1739,25 @@ def main():
         check("nothing came out as an unexplained 'TLS configuration "
               "weakness'",
               any(t == "TLS configuration weakness" for t in titles), False)
+
+        # Regression: a PASSING trust check must not be read as "cannot be
+        # trusted". testssl shares the cert_trust id across pass and fail,
+        # and "trust is via wildcard" / "Ok via SAN" are passes — a real
+        # engagement had both flagged as untrusted against a DigiCert-issued,
+        # non-wildcard certificate.
+        for passing in ("trust is via wildcard",
+                        "Ok via SAN and CN (SNI mandatory)", "passed."):
+            k, _ = cb_issues.for_testssl(
+                {"id": "cert_trust", "severity": "MEDIUM", "finding": passing})
+            check(f"a passing trust result ({passing!r:42}) is not a finding",
+                  k, None)
+        for failing in ("chain of trust NOT ok (self signed)",
+                        "NOT ok (expired)"):
+            k, _ = cb_issues.for_testssl(
+                {"id": "cert_chain_of_trust", "severity": "HIGH",
+                 "finding": failing})
+            check(f"but a real failure ({failing!r:38}) still flags untrusted",
+                  k, "cert_untrusted")
 
         print("\n\033[1mNothing worth reporting is silently folded\033[0m")
         # The regression this exists for: nuclei files its entire
@@ -3128,8 +3177,26 @@ back-end DBMS: MySQL >= 5.6
     check("ROBOT gets its own matching suites",
           "TLS_RSA_WITH_AES_256_CBC_SHA"
           in e_eng._cb_tls_evidence("robot"))
-    check("a weak-cipher finding lists the accepted suites by version",
-          "TLS 1.2" in e_eng._cb_tls_evidence("weak_cipher"))
+    # weak_cipher now names ONLY genuinely-weak suites (NULL/EXPORT/anon/RC4/
+    # DES/MD5/small-key) with the reason each is weak — never every accepted
+    # cipher. An all-AES-CBC/GCM server (Lucky13 territory, Low) yields nothing.
+    check("an AES-CBC/GCM-only server raises no weak-cipher evidence",
+          e_eng._cb_tls_evidence("weak_cipher"), "")
+    weaky = dict(rich)
+    weaky["protocols"] = dict(rich["protocols"])
+    weaky["protocols"]["TLS 1.2"] = rich["protocols"]["TLS 1.2"] + [
+        {"name": "TLS_RSA_WITH_RC4_128_SHA", "bits": 128},
+        {"name": "TLS_RSA_EXPORT_WITH_RC4_40_MD5", "bits": 40}]
+    (Path(e_eng.output_dir)
+     / f"{safe_name}_ssl_ciphers.json").write_text(json.dumps(weaky))
+    e_eng._cb_tls_cache = {}            # drop the cached structured result
+    weak_ev = e_eng._cb_tls_evidence("weak_cipher")
+    check("a genuinely weak suite is named in weak-cipher evidence",
+          "TLS_RSA_EXPORT_WITH_RC4_40_MD5" in weak_ev)
+    check("   with the reason it is weak",
+          "RC4" in weak_ev or "export" in weak_ev.lower())
+    check("   and a sound AES-CBC suite is NOT listed as weak",
+          "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" in weak_ev, False)
     check("a vulnerability with no matching suites gets no invented list",
           e_eng._cb_tls_evidence("sweet32"), "")
 
@@ -3296,24 +3363,32 @@ back-end DBMS: MySQL >= 5.6
     check("   but the suite name itself (which carries the key size) is kept",
           "TLS_RSA_WITH_AES_256_CBC_SHA" in body)
 
-    # ── 2. Weak ciphers separate problematic from AEAD ──────────────────
-    print("\n\033[1m2 — weak ciphers: problematic vs AEAD\033[0m")
-    weak = expl.explain("weak_cipher", suites=SUITES,
+    # ── 2. Weak ciphers covers the GENUINELY weak suites only ───────────
+    #
+    # CBC (Lucky13) and static-RSA (TLS/SSL Static Key Ciphers) each have
+    # their own finding, so "SSL Weak Cipher Suites Supported" must NOT
+    # re-describe them — that was the double-report. With a fixture of only
+    # CBC / static-RSA / AEAD there is nothing left for this finding.
+    print("\n\033[1m2 — weak ciphers: only the genuinely weak suites\033[0m")
+    check("no genuinely-weak suite → weak_cipher explains nothing",
+          expl.explain("weak_cipher", suites=SUITES,
+                       host="example.bike:443"), None)
+    WEAK_OFFERED = [
+        ("TLS_RSA_EXPORT_WITH_RC4_40_MD5", 40),          # export + RC4 + MD5
+        ("TLS_RSA_WITH_NULL_SHA", 0),                    # no encryption
+        ("TLS_DH_anon_WITH_AES_128_CBC_SHA", 128),       # anonymous (+ CBC)
+        ("TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", 128),  # clean AEAD
+    ]
+    weak = expl.explain("weak_cipher", suites=cprops.parse_all(WEAK_OFFERED),
                         host="example.bike:443").text()
-    problem_half, _, other_half = weak.partition("Other suites observed")
-    check("the AEAD suites are not in the problematic half",
-          "TLS_AES_256_GCM_SHA384" in problem_half, False)
-    check("and they are in the other half",
-          "TLS_AES_256_GCM_SHA384" in other_half)
-    check("the CBC suites ARE in the problematic half",
-          "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA" in problem_half)
-    check("each group states its own reason",
-          "static RSA key exchange" in problem_half
-          and "CBC mode" in problem_half)
-    check("the count is of problematic suites, not all of them",
-          weak.startswith("6 of the 12"))
-    check("and a 128-bit key is explicitly not the reason",
-          "128-bit key is not itself a weakness" in weak)
+    for suite in ("TLS_RSA_EXPORT_WITH_RC4_40_MD5", "TLS_RSA_WITH_NULL_SHA",
+                  "TLS_DH_anon_WITH_AES_128_CBC_SHA"):
+        check(f"{suite} is in the finding", suite in weak)
+    check("the CBC/Lucky13 angle is NOT described here (no double report)",
+          "MAC-then-encrypt" in weak or "Lucky 13" in weak, False)
+    check("the clean AEAD suite is not in the problematic half",
+          weak.partition("Other suites observed")[0].find(
+              "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256") == -1)
 
     # ── 3. static RSA distinguished from ECDHE ──────────────────────────
     print("\n\033[1m3 — static RSA is not ECDHE\033[0m")
@@ -3768,9 +3843,9 @@ back-end DBMS: MySQL >= 5.6
         got, _, _ = riskmod.assess(impact, status,
                                    vuln_class="command_injection")
         check(f"{impact} + {status} → {wanted}", got, wanted)
-    check("a missing security header does not become High",
-          riskmod.assess(cb_issues.ISSUES["hsts_missing"]["severity"],
-                         dreg.CONFIRMED, vuln_class="hsts_missing")[0]
+    check("a defence-in-depth header does not become High",
+          riskmod.assess(cb_issues.ISSUES["referrer_policy"]["severity"],
+                         dreg.CONFIRMED, vuln_class="referrer_policy")[0]
           in ("INFO", "LOW", "MEDIUM"))
 
     print("\n\033[1mReflection: harmless versus unsafe\033[0m")
@@ -3901,21 +3976,16 @@ back-end DBMS: MySQL >= 5.6
           by_key["tls"].count, 4)
     check("   and it is titled for a reader",
           by_key["tls"].title, "TLS/SSL — Several Issues Detected")
-    check("2. three CSP findings form one group", by_key["csp"].count, 3)
-    check("   titled for CSP", by_key["csp"].title,
-          "Content-Security-Policy — Several Issues Detected")
-    check("3. the header findings group too", by_key["headers"].count, 3)
-    check("   titled for headers", by_key["headers"].title,
-          "HTTP Security Headers — Several Issues Detected")
-
-    # 4. CSP is not also under HTTP Security Headers
-    csp_ids = {id(f) for f in by_key["csp"].findings}
-    header_ids = {id(f) for f in by_key["headers"].findings}
-    check("4. no finding is in both CSP and HTTP Security Headers",
-          csp_ids & header_ids, set())
-    check("   the CSP keys are the CSP ones",
-          sorted(f.key for f in by_key["csp"].findings),
-          ["cross_site_framing", "csp_form_hijack", "csp_unsafe_script"])
+    # CSP and Cross-Site Framing are folded into HTTP Security Headers, so
+    # there is no separate CSP group — 3 CSP/framing + 3 header findings = 6.
+    check("2. no separate CSP group is formed", "csp" in by_key, False)
+    check("3. CSP, framing and header findings form ONE group",
+          by_key["headers"].count, 6)
+    check("   titled Missing HTTP Security Headers", by_key["headers"].title,
+          "Missing HTTP Security Headers — Several Issues Detected")
+    check("4. the group holds the CSP/framing keys alongside the headers",
+          {"cross_site_framing", "csp_form_hijack", "csp_unsafe_script"}
+          <= {f.key for f in by_key["headers"].findings})
 
     # 5. unrelated findings stay separate
     check("5. unrelated findings are not grouped", len(loose), 2)
@@ -3992,9 +4062,9 @@ back-end DBMS: MySQL >= 5.6
           any(f.key == "csp_missing" for f in header_group.findings))
     check("   and is not left as a row of its own",
           any(f.key == "csp_missing" for f in one_csp[1]), False)
-    check("   while several CSP findings still form their own group",
+    check("   and several CSP findings fold into HTTP Security Headers too",
           {g.key for g in groups_mod.organise(CSP + HEADERS)[0]},
-          {"csp", "headers"})
+          {"headers"})
     check("   with no finding counted twice",
           groups_mod.total_shown(*groups_mod.organise(CSP + HEADERS)),
           len(CSP + HEADERS))
@@ -4002,7 +4072,7 @@ back-end DBMS: MySQL >= 5.6
     # 2. HSTS is a response header, found the way a missing CSP is
     # found. Grouping it under TLS/SSL implied testssl had reported it,
     # and buried a Medium finding behind a chevron.
-    hsts = made("hsts_missing", "MEDIUM",
+    hsts = made("hsts_missing", "HIGH",
                 "HTTP Strict-Transport-Security not set", "headers")
     with_hsts = groups_mod.organise(TLS + [hsts])
     check("HSTS is never folded into the TLS group",
