@@ -1,7 +1,7 @@
 ================================================================================
  COMMAND BRIDGE v4 — PROJECT REFERENCE & CHANGELOG
  (Reference doc for Claude / future sessions. Keep this updated after changes.)
- Last updated: 2026-12-01
+ Last updated: 2026-12-02
 ================================================================================
 
 HOW TO USE THIS FILE
@@ -18,6 +18,114 @@ HOW TO USE THIS FILE
 ================================================================================
  CHANGELOG (most recent first)
 ================================================================================
+
+## 2026-12-02 — TLS FP FIXES, HSTS RANK, REDIRECT FP, JS CRASH #2 (6.12.26)
+
+Weak-cipher false positive (cb_issues.py / coffee_break.py):
+ - "SSL Weak Cipher Suites Supported" (Medium) no longer fires for a server
+   that only offers AES-CBC/GCM. CBC is Lucky13 (Low) and has its own finding.
+   Root cause: testssl's cipher-strength rating records (cipherlist_/std_,
+   including the CBC "AVERAGE" tier) all mapped to weak_cipher. The mapping now
+   matches only the genuinely-weak lists (NULL/aNULL/EXP/EXPORT/LOW/DES/RC4/
+   3DES/IDEA/WEAK/56/64); cipher_negotiated is dropped (it is the suite in
+   use, not a weakness).
+ - weak_cipher EVIDENCE now names only the genuinely-weak suites (NULL/EXPORT/
+   anon/RC4/DES/MD5/sub-128-bit) with the reason each is weak — never every
+   accepted cipher, and never the CBC/Lucky13 angle.
+
+HSTS ranking (cb_issues.py):
+ - "Strict-Transport-Security is missing" is now HIGH (was MEDIUM): without it
+   a path attacker strips the redirect (sslstrip) and downgrades the session.
+   Being HIGH, it sorts ABOVE the Missing HTTP Security Headers group (whose
+   worst is Medium: Cross-Site Framing), which is where the user wants it.
+
+Open-redirect false positive (coffee_break.probe_redirects):
+ - Reported ONLY when the server actually sends the browser OFF-SITE: the
+   Location is resolved against the request URL and its HOST is compared to the
+   canary host. The old check was a substring test, so a same-site 3xx
+   (Next.js trailing-slash 308) that echoes the ?next=…canary… back into its
+   Location query was reported though the browser never leaves the site.
+ - Canary host is now evalian.co.uk (was cb-canary.example). A confirmed
+   off-site redirect reports as Confirmed with the request/response/Location
+   as observed evidence; scheme-relative (//host) and backslash tricks are
+   normalised the way a browser does before the host check.
+
+JS Investigator crash #2 — the real cause (js_vuln_db.py):
+ - The 6.12.25 memory bound was not the whole story. The freeze-then-crash on
+   Next.js (UI timers frozen ~33 s, then the app dies) was CATASTROPHIC REGEX
+   BACKTRACKING in the library detectors. Minified bundles are a single
+   multi-MB line with no newlines, so an unbounded lazy gap (".*?" / "[^\n]*?")
+   in a content detector expands across the whole line and backtracks for every
+   library-name occurrence. A Python `re` match holds the GIL, so the whole app
+   (UI included) froze until the OS killed it.
+ - Fixed: every detector gap is now BOUNDED (_GAP = "[^\n]{0,120}?"), so each
+   detector runs in time linear in the file size and can never hang. Detection
+   runs over a 300 KB slice (DETECT_SLICE_PER_FILE); the investigation grep
+   corpus stays bounded as before.
+
+JS Investigator — more libraries (js_vuln_db.py):
+ - Added Next.js, Nuxt, Remix, Svelte, Preact, Alpine.js, GSAP, three.js,
+   day.js, Popper, DataTables, Highcharts, Leaflet, video.js, core-js, Redux,
+   RxJS (43 detectors now; all appear in the dropdown automatically).
+ - Presence-only detectors: frameworks whose version is NOT in the client
+   bundle (Next.js, Nuxt, Remix, SvelteKit) are detected without a version —
+   detect() reports them with an empty version, the investigator says the
+   framework is in use and that no CVE lookup was possible (confirm the version
+   from the server/package files). detect() guards m.group(1) on a no-group
+   regex.
+
+
+## 2026-12-01 — TLS FIXES + JS INVESTIGATOR CRASH + HEADER GROUPING (6.12.25)
+
+Follow-up corrections to the 6.12.24 TLS taxonomy work, plus two bug fixes.
+
+TLS severity / overlap:
+ - Lucky13 (CBC) is LOW, not Medium — it is Low everywhere (CVE-2013-0169,
+   CVSS ~2.6; SSL Labs treats CBC/Lucky13 as low). Changed in tls_findings.py
+   and cb_issues.py.
+ - No more double reporting of CBC suites. A suite that is genuinely weak
+   (3DES/Sweet32, RC4, NULL/EXPORT/anon/small-key) is reported under THAT
+   finding; Lucky13 then lists only the otherwise-sound AES-CBC suites. Done
+   in tls_findings.detect() (CBC list excludes weak suites) and in Coffee
+   Break (_CIPHER_ISSUES reordered worst-first + a `claimed` set so a suite is
+   listed once). explanations.weak_ciphers() now scopes itself to the severe
+   weaknesses only (CBC_MODE / STATIC_RSA / NO_FORWARD_SECRECY excluded), so
+   "SSL Weak Cipher Suites Supported" no longer re-describes Lucky13.
+ - "Weak signature algorithms offered for TLS 1.2" (tls_weak_signature_alg) is
+   no longer reported — not a report finding title. Removed from
+   TESTSSL_NAMED_INFO.
+
+TLS false positives (cb_issues.for_testssl):
+ - testssl shares the cert_trust / chain_of_trust id across PASS and FAIL.
+   "trust is via wildcard" and "Ok via SAN and CN" are PASSES (hostname
+   matched a wildcard SAN; trust succeeded) and were being reported as "SSL
+   Certificate Cannot Be Trusted" against a DigiCert-issued, non-wildcard
+   cert. Now a cert_trust record is a finding ONLY when the text shows a
+   failure (_CERT_TRUST_FAIL); a pass returns None. Fixes both the untrusted
+   and the phantom-wildcard reads of the same record.
+
+Certificate evidence (copy-paste for the report):
+ - ssl_cipher_check.py cert section now captures subject, issuer, expiry, the
+   actual trust validation error, and the presented chain (subject by
+   subject). tls_findings cert findings embed these as evidence. Coffee Break
+   reuses the SSL/TLS Analysis's own report_findings evidence for cert/cipher
+   findings when available (_cb_canonical_tls_evidence), instead of testssl's
+   terse "cert_trust_wildcard: trust is via wildcard" line.
+
+Finding grouping (finding_groups.py):
+ - Cross-Site Framing and the CSP findings now live under one group,
+   "Missing HTTP Security Headers" (the separate Content-Security-Policy group
+   is gone) — where a reader and the report look for header controls.
+
+JS Investigator crash (js_investigator.py):
+ - Running it against a Next.js (or any webpack) app crashed/closed the app a
+   few seconds in: it concatenated up to 200 × 3 MB (~600 MB) of minified JS
+   and ran the investigation regexes over all of it → the OS killed the
+   process (OOM). Now the grep corpus is bounded — a 600 KB slice per file and
+   a 12 MB total ceiling — detection runs over a bounded slice (avoids regex
+   backtracking on huge chunks), and per-file detect + per-library assess are
+   wrapped so one bad file/library cannot abort the run.
+
 
 ## 2026-12-01 — TLS/SSL FINDINGS USE THE REPORT TAXONOMY (6.12.24)
 
