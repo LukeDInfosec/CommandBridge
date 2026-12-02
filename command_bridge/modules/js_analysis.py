@@ -33,7 +33,7 @@ from urllib import request as _urlrequest
 from urllib.parse import urlparse, urljoin, unquote
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from PyQt6.QtCore import QObject, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QObject, QThread, pyqtSignal
 from PyQt6.QtWidgets import QMessageBox
 
 
@@ -353,10 +353,24 @@ class JsAnalysisMixin:
         self._js_thread = QThread()
         self._js_worker.moveToThread(self._js_thread)
         self._js_thread.started.connect(self._js_worker.run)
-        self._js_worker.progress.connect(lambda m: self.console.append_ansi(m))
-        self._js_worker.finished.connect(self._on_js_analysis_done)
+        # Bound method of self (GUI-thread QObject) + QueuedConnection, so the
+        # console write runs on the GUI thread. A bare lambda had no receiver
+        # QObject, so PyQt ran it on the worker thread — an off-thread GUI call
+        # that can crash the app (same bug fixed in the JS Investigator and
+        # Coffee Break workers).
+        queued = Qt.ConnectionType.QueuedConnection
+        self._js_worker.progress.connect(self._on_js_analysis_progress, queued)
+        self._js_worker.finished.connect(self._on_js_analysis_done, queued)
         self._js_worker.finished.connect(self._js_thread.quit)
+        self._js_thread.finished.connect(self._js_worker.deleteLater)
+        self._js_thread.finished.connect(self._js_thread.deleteLater)
         self._js_thread.start()
+
+    def _on_js_analysis_progress(self, message):
+        try:
+            self.console.append_ansi(message)
+        except Exception:
+            pass
 
     def _on_js_analysis_done(self, result):
         if result.get("error"):

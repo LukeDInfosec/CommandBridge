@@ -474,11 +474,12 @@ ISSUES = {
         "clean.",
         "CWE-693"),
     "hsts_missing": _issue(
-        # HIGH: without HSTS a path attacker strips the HTTP→HTTPS redirect
-        # (sslstrip) and downgrades the whole session — a transport weakness,
-        # worse than the defence-in-depth header findings it sits beside, and
-        # it ranks above the Missing HTTP Security Headers group accordingly.
-        "HIGH", "Strict-Transport-Security is missing",
+        # MEDIUM. It is the most serious of the response-header findings (a
+        # path attacker can strip the HTTP→HTTPS redirect), so it is ranked
+        # ABOVE the Missing HTTP Security Headers group in the UI — but the
+        # rating itself is Medium, not High. The ranking is done in the view
+        # (tabs_coffee._cb_dress_finding), not by inflating the severity.
+        "MEDIUM", "Strict-Transport-Security is missing",
         "A browser that has never seen the HTTPS site will try HTTP first, "
         "which is where an attacker on the path strips the redirect.",
         "Send 'max-age=31536000; includeSubDomains' over HTTPS, and consider "
@@ -1909,6 +1910,17 @@ def is_observation(line):
     return any(pattern.search(str(line or "")) for pattern in OBSERVATION_ONLY)
 
 
+#: The cipher-list RATING records testssl emits (cipherlist_* / std_*) are
+#: category summaries, not findings — cipherlist_OBSOLETED, cipherlist_AVERAGE,
+#: cipherlist_STRONG and so on were being reported as "Unclassified TLS
+#: configuration checks". They are suppressed as informational, EXCEPT the
+#: genuinely-weak lists below, which are real weak-cipher findings and must not
+#: be swallowed. This pattern is the exception that rescues them.
+WEAK_CIPHERLIST_ID = re.compile(
+    r"^(cipherlist|std)_(null|anull|exp|export|low|des|rc4|3des|idea|weak|"
+    r"56|64)", re.I)
+
+
 #: testssl records that describe the configuration rather than fault it. These
 #: come back on every host and were being reported as "TLS configuration
 #: weakness" with the raw record as the only explanation.
@@ -1920,7 +1932,7 @@ TESTSSL_INFORMATIONAL = re.compile(
     r"HTTP_(status_code|clock_skew|headerTime)|banner_|service|"
     r"engine_problem|scanTime|clientsimulation|protocol_negotiated|"
     r"TLS_extensions|TLS_session_ticket|SSL_sessionID_support|"
-    r"sub_cipherlists|std_|grade|cert_chain_of_trust$|"
+    r"sub_cipherlists|std_|cipherlist_|grade|cert_chain_of_trust$|"
     # testssl's own bookkeeping and its rating section. None of these
     # fault anything, and all of them were falling through to
     # tls_generic — which is how a finding reading

@@ -41,7 +41,7 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
 from PyQt6 import QtCore
-from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QObject, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QMessageBox
 
 from command_bridge.constants import BASE_DIR
@@ -1439,10 +1439,25 @@ class CoffeeBreakMixin:
             return "running"
 
     def skip_coffee_break_stage(self):
-        """Give up on the stage that is running and move to the next one."""
+        """Give up on the stage that is running and move to the next one.
+
+        A shell stage is skipped by killing its external process. A built-in
+        Python probe has no external process, so stopping the command runner
+        did nothing and the probe kept running — Skip appeared to hang. It is
+        interrupted instead by tripping the run gate, which raises Stopped out
+        of the probe's next request; _cb_worker_done then clears the gate so
+        the following stages still run (this is a per-stage skip, not a Stop).
+        """
         if not getattr(self, "_cb_active", False):
             return
         self._cb_skip_requested = True
+        # Built-in probe running: interrupt it through the gate.
+        if getattr(self, "_cb_worker", None) is not None:
+            try:
+                self._cb_gate.stop()
+            except Exception:                               # noqa: BLE001
+                pass
+        # Shell stage running: kill the external process.
         try:
             self.runner.stop()
         except Exception:
@@ -1517,27 +1532,73 @@ class CoffeeBreakMixin:
 
     def _cb_start_worker(self, stage):
         context = self._cb_worker_context()
+        self._cb_worker_stage = stage
         self._cb_thread = QThread()
         self._cb_worker = _CBWorker(stage["probe"], context)
         self._cb_worker.moveToThread(self._cb_thread)
         self._cb_thread.started.connect(self._cb_worker.run)
-        self._cb_worker.progress.connect(
-            lambda line: self.console.append_ansi(f"    {line}\n"))
-        self._cb_worker.finished.connect(
-            lambda findings, artefacts, error:
-            self._cb_worker_done(stage, findings, artefacts, error))
+        # CRITICAL: progress and finished BOTH touch GUI widgets (the console
+        # and the stage rows), so they MUST run on the GUI thread. Connecting
+        # to bare lambdas gave them no receiver QObject, so PyQt used a DIRECT
+        # connection and ran console.append_ansi() / _cb_worker_done() —
+        # including every UI update inside it — ON THE WORKER THREAD. Touching
+        # widgets off the GUI thread is undefined behaviour: it is what made
+        # Skip freeze the app and left Stop unreliable. Bound methods of self
+        # (a GUI-thread QObject) with an explicit QueuedConnection fix it.
+        queued = Qt.ConnectionType.QueuedConnection
+        self._cb_worker.progress.connect(self._cb_on_worker_progress, queued)
+        self._cb_worker.finished.connect(self._cb_on_worker_finished, queued)
         self._cb_thread.start()
 
-    def _cb_worker_done(self, stage, findings, artefacts, error):
+    def _cb_on_worker_progress(self, line):
+        """Worker progress → console, always on the GUI thread."""
         try:
-            self._cb_thread.quit()
-            self._cb_thread.wait(3000)
-        except Exception:
+            self.console.append_ansi(f"    {line}\n")
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    def _cb_on_worker_finished(self, findings, artefacts, error):
+        """Runs on the GUI thread (queued). Joins the thread, then hands off.
+
+        The worker emits `finished` as the last thing it does, so by the time
+        this queued slot runs the probe has returned and quit()+wait() joins
+        almost instantly. Joining here (rather than scheduling a deferred
+        deleteLater) means the QThread is never nulled while still running —
+        which otherwise aborts with "QThread: Destroyed while thread is still
+        running" — and the next stage cannot start a new worker on top of an
+        old one that has not yet stopped.
+        """
+        stage = getattr(self, "_cb_worker_stage", None)
+        try:
+            if self._cb_thread is not None:
+                self._cb_thread.quit()
+                self._cb_thread.wait(3000)
+        except Exception:                                   # noqa: BLE001
             pass
         self._cb_thread = None
         self._cb_worker = None
+        if stage is not None:
+            self._cb_worker_done(stage, findings, artefacts, error)
 
-        if error:
+    def _cb_worker_done(self, stage, findings, artefacts, error):
+        # The run was stopped while this probe was in flight: the Stop handler
+        # already set the UI to "stopped", so do not relabel the stage and do
+        # not advance — just let the worker unwind quietly.
+        if not getattr(self, "_cb_active", False) \
+                and not self._cb_skip_requested:
+            return
+        # A skip that tripped the gate to interrupt this probe must not stop
+        # the WHOLE run — clear the gate so the following stages still run.
+        if self._cb_skip_requested and getattr(self, "_cb_active", False):
+            try:
+                self._cb_gate.reset()
+            except Exception:                               # noqa: BLE001
+                pass
+            self._cb_ui_call("_cb_ui_stage", stage["key"], "skipped",
+                             "skipped by the operator")
+            self.console.append_ansi(
+                f"    [i] {stage['name']} skipped by the operator.\n")
+        elif error:
             self.console.append_ansi(f"    [!] {stage['name']} failed: {error}\n")
             self._cb_ui_call("_cb_ui_stage", stage["key"], "failed", error)
         else:
@@ -1546,7 +1607,10 @@ class CoffeeBreakMixin:
             self._cb_artifacts.update(artefacts or {})
             self._cb_ui_call("_cb_ui_stage", stage["key"], "done",
                              f"{len(findings)} finding(s)")
-        QTimer.singleShot(0, self._cb_advance)
+        # Only keep the chain moving while the run is still active — a Stop
+        # pressed during this stage must not be followed by the next one.
+        if getattr(self, "_cb_active", False):
+            QTimer.singleShot(0, self._cb_advance)
 
     def _cb_on_command_finished(self, exit_code):
         """Called from OutputMixin.on_command_finished while the chain runs."""
@@ -2848,6 +2912,11 @@ class CoffeeBreakMixin:
             # as a weakness with the raw record as the only explanation.
             informational = bool(
                 cb_issues.TESTSSL_INFORMATIONAL.match(identifier))
+            # A genuinely-weak cipher list (cipherlist_LOW, std_EXPORT, …) is a
+            # real finding even though all the other cipherlist_/std_ rating
+            # records are informational noise (cipherlist_OBSOLETED etc.).
+            if informational and cb_issues.WEAK_CIPHERLIST_ID.match(identifier):
+                informational = False
             if informational:
                 named = cb_issues.for_testssl_informational(record)
                 if not named:
