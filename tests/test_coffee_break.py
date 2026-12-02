@@ -1759,6 +1759,33 @@ def main():
             check(f"but a real failure ({failing!r:38}) still flags untrusted",
                   k, "cert_untrusted")
 
+        # Regression: testssl's cipher-list RATING records are category
+        # summaries, not findings. cipherlist_OBSOLETED / AVERAGE / STRONG were
+        # being reported as "Unclassified TLS configuration checks". They are
+        # suppressed as informational; only the genuinely-weak lists survive.
+        rate = Engine(base)
+        rate_json = rate.output_dir / "rate_testssl.json"
+        rate_json.write_text(json.dumps([
+            {"id": "cipherlist_OBSOLETED", "severity": "LOW",
+             "finding": "offered"},
+            {"id": "cipherlist_AVERAGE", "severity": "LOW",
+             "finding": "offered"},
+            {"id": "cipherlist_STRONG", "severity": "OK", "finding": "offered"},
+            {"id": "cipherlist_LOW", "severity": "HIGH",
+             "finding": "offered (NOT ok): DES-CBC-SHA"},
+        ]))
+        rate._cb_parse_testssl(
+            {"key": "testssl", "artefact_file": str(rate_json)}, "")
+        rate_titles = [f.title for f in rate._cb_findings]
+        check("cipherlist_OBSOLETED is NOT reported as a finding",
+              any("OBSOLETED" in t or "Unclassified" in t for t in rate_titles),
+              False)
+        check("the cipher-list rating records do not become 'Unclassified' "
+              "findings",
+              any("Unclassified TLS" in t for t in rate_titles), False)
+        check("but a genuinely weak cipher list is still a weak-cipher finding",
+              any(f.key == "weak_cipher" for f in rate._cb_findings))
+
         print("\n\033[1mNothing worth reporting is silently folded\033[0m")
         # The regression this exists for: nuclei files its entire
         # exposed-panels library at severity "info" with no remediation, and
