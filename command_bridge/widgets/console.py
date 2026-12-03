@@ -455,6 +455,28 @@ class EnhancedConsole(QTextEdit):
                 changed = True
                 continue
 
+            # [PROOF] — version evidence (file + snippet) a tester cites in a
+            # report. Shown in the ok colour: it is a positive, useful fact.
+            if stripped.startswith('[PROOF]'):
+                escaped = _keep_spacing(html.escape(line.expandtabs(4)))
+                formatted_lines.append(
+                    f'<span style="color: {self._colors["ok"]}; '
+                    f'font-weight: bold;">{escaped}</span><br>'
+                )
+                changed = True
+                continue
+
+            # [LINKS] — authoritative advisory pages to cross-check; info
+            # colour, since it is a pointer to follow, not a verdict.
+            if stripped.startswith('[LINKS]'):
+                escaped = _keep_spacing(html.escape(line.expandtabs(4)))
+                formatted_lines.append(
+                    f'<span style="color: {self._colors["info"]}; '
+                    f'font-weight: bold;">{escaped}</span><br>'
+                )
+                changed = True
+                continue
+
             # [REVIEW] — a versioned service with no confident CVE match, shown
             # in the info colour so it reads as "look at this", not "safe".
             if stripped.startswith('[REVIEW]'):
