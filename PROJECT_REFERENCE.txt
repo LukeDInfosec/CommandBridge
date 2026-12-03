@@ -19,6 +19,170 @@ HOW TO USE THIS FILE
  CHANGELOG (most recent first)
 ================================================================================
 
+## 2026-12-03 — JS INVESTIGATOR: RUNTIME VERSIONS + AUTH SCOPE (6.12.31)
+
+Two big capabilities so the Investigator stops missing CVEs and stops signing
+things off as safe when they are not.
+
+1. Runtime version detection (the Wappalyzer-style ground truth).
+   A static fetch cannot read a version that only exists after the page's JS
+   runs (window.next.version). New modules/js_runtime.py loads the target in
+   headless Chromium (Playwright — the SAME engine the Active Scanner already
+   bundles) and evaluates per-library accessor expressions
+   (js_vuln_db.RUNTIME_PROBES) in the live page — exactly what a tester types
+   into the console. Reliable accessors are shipped for ~30 libraries
+   (next.version, jQuery.fn.jquery, the [ng-version] attribute for Angular, the
+   React DevTools-hook renderers, Vue __vue_app__.version, _.VERSION,
+   THREE.REVISION, …). Runs automatically as a fallback/corroboration after the
+   crawl; degrades to nothing (keeps the static result) if Playwright is
+   unavailable or the page can't be reached. This is what fills in Next.js
+   15.x etc. and surfaces the High/Medium CVEs the static-only pass was
+   missing. Proof is recorded as "window/runtime → <expr> ⇒ \"<version>\"".
+
+2. Authentication-aware scanning. The Investigator's fetcher previously sent
+   only a User-Agent, so it always crawled logged-out. Now it threads the
+   operator header/cookie box AND the Active Scan tab's AuthConfig (reusing
+   scanner/session.py Authenticator — browser login, cookie absorption, bearer
+   capture) into the crawl, the per-file fetch AND the headless browser context
+   (_InvestigatorWorker.headers/cookies/authconfig; _authenticate() runs the
+   login in the worker thread, never the GUI thread). So it sees the post-login
+   bundles and functionality.
+
+3. Never sign off "safe" (reporting-policy change). A vulnerable version is now
+   ALWAYS a finding at the CVE's own severity. "Sink not observed" is no longer
+   shown with a green tick — it is [REVIEW] with an explicit caveat that it was
+   not seen in the N pages crawled at the current {authenticated|unauthenticated}
+   scope, that untested/authenticated-only functionality (e.g. file upload) may
+   still use it, and that this is NOT a clean result. The summary repeats the
+   warning and, after an unauthenticated run, says to re-run with a session.
+
+New files: modules/js_runtime.py, tests/test_js_runtime.py (11 — incl. an
+auth-gated library that only appears with a session cookie). test_js_investigator
+pins runtime=False to stay static/deterministic.
+
+
+## 2026-12-02 — CIPHERLIST RATING NOISE + HSTS BACK TO MEDIUM (6.12.30)
+
+ - "Unclassified TLS configuration checks: cipherlist_OBSOLETED" is no longer a
+   finding. testssl's cipher-list RATING records (cipherlist_OBSOLETED /
+   AVERAGE / STRONG, and the std_* equivalents) are category summaries, not
+   weaknesses; they were falling through to the tls_generic "Unclassified"
+   finding. cipherlist_ is now in TESTSSL_INFORMATIONAL (suppressed), EXCEPT
+   the genuinely-weak lists (cb_issues.WEAK_CIPHERLIST_ID: cipherlist_LOW/NULL/
+   EXPORT/DES/RC4/3DES/…), which the parser still routes to the weak_cipher
+   finding.
+ - HSTS back to MEDIUM. 6.12.28 made "Strict-Transport-Security is missing"
+   HIGH to rank it above the Missing HTTP Security Headers group; the correct
+   rating is MEDIUM. It is reverted to MEDIUM, and the ranking is now done in
+   the VIEW instead: tabs_coffee._CB_RANK_BOOST gives hsts_missing a half-step
+   sort bump (rank +0.5) so it sits above the other Medium header findings and
+   the group, while still displaying "MEDIUM". Severity is not inflated to
+   achieve ordering.
+ - Tests: test_coffee_break gains a cipherlist-rating regression (933 total).
+
+
+## 2026-12-02 — COFFEE BREAK STOP/SKIP RELIABILITY + OFF-THREAD GUI (6.12.29)
+
+Two reported faults, same root as the JS Investigator crash:
+
+1. Skip froze the app; Stop sometimes did nothing and the chain carried on.
+   - Off-thread GUI: _cb_start_worker wired the built-in probe worker's
+     progress AND finished to bare lambdas, so console.append_ansi() and the
+     whole of _cb_worker_done() (every stage-row/console update) ran ON THE
+     WORKER THREAD. Fixed: bound methods _cb_on_worker_progress /
+     _cb_on_worker_finished with Qt.ConnectionType.QueuedConnection, so they
+     run on the GUI thread. (Same bare-lambda bug also fixed in
+     modules/js_analysis.py — the JS Recon worker's progress line.)
+   - Skip could not interrupt a Python probe: skip_coffee_break_stage only
+     called runner.stop() (the EXTERNAL command runner), which a built-in
+     probe does not use, so the probe ran to completion. Now, when a worker is
+     running, Skip trips the run gate (gate.stop()), which raises Stopped out
+     of the probe's next gated request; _cb_worker_done detects the skip,
+     clears the gate (gate.reset()) so the following stages still run, marks
+     the stage "skipped", and advances. Shell stages are still skipped by
+     killing the process.
+   - Stop now holds: _cb_worker_done returns early when the run is no longer
+     active (and is not a skip), so a Stop during a built-in stage neither
+     relabels the stage nor advances to the next one. The advance at the end
+     of _cb_worker_done is gated on _cb_active.
+   - Thread teardown: _cb_on_worker_finished joins the thread (quit()+wait,
+     which returns instantly because finished is emitted last) before nulling
+     the refs, so the QThread is never nulled while running ("QThread:
+     Destroyed while thread is still running").
+
+New test — tests/test_coffee_control.py (9 checks): drives the real window with
+a built-in stage whose probe blocks on the gate, then fires Skip / Stop while
+it runs. Asserts Skip moves on to the next stage, Stop ends the run without
+advancing, and every progress callback arrives on the GUI thread.
+
+
+## 2026-12-02 — JS INVESTIGATOR: VERSION DETECTION + PROOF (6.12.28)
+
+Two things a pentester needs when writing up an outdated JS library: the
+version, and a link to the file that PROVES it. Both added for every library.
+
+Version proof for ALL libraries (js_vuln_db.py / js_investigator.py):
+ - New db.detect_detailed(url, content) returns, per hit: library, version,
+   where ("content"/"uri"), the matched SNIPPET in context, and proof_url (the
+   file it was found in). db.detect() is unchanged (kept as a thin wrapper) so
+   existing callers/tests still work.
+ - The investigator records the strongest proof per library+version (a content
+   match with a snippet beats a filename-only match) and prints a [PROOF] block
+   under each finding: the File URL and the exact Snippet, ready to paste into
+   a report as "the version is proven by …". Console colours [PROOF] green.
+
+Next.js version from the bundle, like Wappalyzer (js_vuln_db.py):
+ - Wappalyzer reads window.next.version at RUNTIME (browser extension). A
+   static tool can still find it, because Next inlines that version into a
+   client chunk (window.next = { …, version:"15.5.28", appDir… }) and Terser
+   does not mangle those keys by default. Added version-bearing content
+   detectors for Next.js, anchored on Next-specific neighbours (window.next=,
+   appDir) so a stray {version:"…"} from another library is not misread.
+   Falls back to presence-only when no version literal is in the assets.
+ - Detection slice raised to 1 MB per file (the version assignment can sit well
+   into a framework chunk); detector gaps are bounded, so this stays linear.
+ - De-dup: when a real version is found for a library anywhere, the
+   presence-only (empty-version) hit for it is dropped, so a framework is not
+   listed twice (once as "version not determined").
+
+Tests: test_js_vuln_db.py gains Next.js version-shape + proof checks (31 total);
+test_js_investigator.py serves a framework chunk carrying window.next version
+and asserts the reported version is 15.5.28 with a file URL + snippet proof
+(14 total).
+
+
+## 2026-12-02 — JS INVESTIGATOR CRASH: THE REAL CAUSE (6.12.27)
+
+The crash was NOT only the regex backtracking fixed in 6.12.26. The root
+cause was a Qt threading violation in js_investigator.py:
+
+    worker.progress.connect(lambda m: self.console.append_ansi(m))
+
+A bare lambda has no receiver QObject, so PyQt cannot tell which thread the
+receiver lives on and uses a DIRECT connection — meaning console.append_ansi()
+(a GUI call that mutates a QTextEdit) ran INSIDE THE WORKER THREAD. Touching a
+widget off the GUI thread is undefined behaviour and aborts the process; it
+fired on every progress line during the crawl, which is why the app died
+mid-run.
+
+Fix:
+ - progress + finished are connected to BOUND METHODS of the window
+   (_cb_jsinv_progress / _on_js_investigator_done), which live on the GUI
+   thread, with an explicit Qt.ConnectionType.QueuedConnection — so the slots
+   always run on the GUI thread.
+ - Thread teardown no longer nulls refs or waits inside the finished slot.
+   thread.finished now drives worker.deleteLater + thread.deleteLater +
+   _cb_jsinv_cleanup, so the QThread is never garbage-collected while still
+   running (which is its own "Destroyed while thread is still running" abort).
+
+New test — tests/test_js_investigator.py (10 checks): serves a nasty
+single-line minified blob + a couple of JS files from a local HTTP server and
+runs the REAL worker on a REAL QThread with the event loop pumping. It asserts
+the run finishes, detection is fast (no backtracking), libraries are
+fingerprinted, and — the key one — every progress update arrives on the GUI
+thread, not the worker. This fails if the off-thread-GUI bug ever returns.
+
+
 ## 2026-12-02 — TLS FP FIXES, HSTS RANK, REDIRECT FP, JS CRASH #2 (6.12.26)
 
 Weak-cipher false positive (cb_issues.py / coffee_break.py):
