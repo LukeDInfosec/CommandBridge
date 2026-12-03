@@ -46,33 +46,85 @@ INVESTIGATE_TOTAL_BUDGET = 12_000_000     # bytes of app JS kept in total
 # Library banners and version markers sit near the top of a file, so detection
 # runs over a smaller slice than the investigation grep — this keeps total
 # detection time low on a site with many large chunks.
-DETECT_SLICE_PER_FILE = 300_000
+DETECT_SLICE_PER_FILE = 1_000_000
 
 
 class _InvestigatorWorker(QObject):
     progress = pyqtSignal(str)
     finished = pyqtSignal(dict)
 
-    def __init__(self, target, focus_library=None, use_osv=True):
+    def __init__(self, target, focus_library=None, use_osv=True,
+                 headers=None, cookies=None, authconfig=None,
+                 runtime=True):
         super().__init__()
         self.target = target.rstrip("/")
         self.focus = (focus_library or "").strip().lower() or None
         self.use_osv = use_osv
+        # Auth: operator headers/cookies now, plus whatever the scanner's
+        # authenticated session (authconfig) earns when login runs in-thread.
+        self.headers = dict(headers or {})
+        self.cookies = dict(cookies or {})
+        self.authconfig = authconfig
+        self.auth_label = "unauthenticated"
+        self.runtime = runtime
         p = urlparse(target if "://" in target else "http://" + target)
         self.scheme = p.scheme or "http"
         self.base_host = p.netloc
         self.base_domain = _registrable_domain(p.hostname or "")
 
     # ── HTTP ─────────────────────────────────────────────────────────────────
+    def _request_headers(self):
+        h = {"User-Agent": _UA}
+        h.update(self.headers or {})
+        if self.cookies:
+            jar = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+            # Respect an explicit Cookie header the operator set.
+            if not any(k.lower() == "cookie" for k in h):
+                h["Cookie"] = jar
+        return h
+
     def _get(self, url, max_bytes=MAX_JS_BYTES, timeout=12):
         try:
-            req = _urlrequest.Request(url, headers={"User-Agent": _UA})
+            req = _urlrequest.Request(url, headers=self._request_headers())
             with _urlrequest.urlopen(req, timeout=timeout, context=_ctx()) as r:
                 ct = r.headers.get("Content-Type", "")
                 body = r.read(max_bytes).decode("utf-8", errors="replace")
                 return r.status, ct, body
         except Exception:
             return None, "", ""
+
+    # ── authentication ────────────────────────────────────────────────────────
+    def _authenticate(self):
+        """Run the scanner's authenticated session (if configured), in-thread,
+        and fold the cookies/headers it earns into this run. Never raises."""
+        cfg = self.authconfig
+        if cfg is None or getattr(cfg, "strategy", "none") == "none":
+            return
+        try:
+            from command_bridge.modules.scanner.session import Authenticator
+            import requests
+            auth = Authenticator(cfg, report=lambda m: self.progress.emit(
+                f"    [auth] {m}\n"))
+            ok = auth.login()
+            try:
+                jar = requests.utils.dict_from_cookiejar(auth.session.cookies)
+            except Exception:                       # noqa: BLE001
+                jar = {}
+            self.cookies.update(jar or {})
+            for k, v in (auth.session.headers or {}).items():
+                if k.lower() in ("authorization",) or k.lower().startswith("x-"):
+                    self.headers[k] = v
+            if ok and (jar or auth.session.headers.get("Authorization")):
+                self.auth_label = "authenticated"
+                self.progress.emit("    [auth] session established — crawling "
+                                    "and probing as the logged-in user.\n")
+            else:
+                self.progress.emit("    [auth] login did not confirm; "
+                                    "continuing unauthenticated.\n")
+        except Exception as exc:                    # noqa: BLE001
+            self.progress.emit(f"    [auth] could not authenticate "
+                               f"({type(exc).__name__}); continuing "
+                               f"unauthenticated.\n")
 
     def _same_site(self, host):
         return host and (host == self.base_host
@@ -113,19 +165,29 @@ class _InvestigatorWorker(QObject):
     def run(self):
         result = {"libraries": [], "error": ""}
         try:
+            # Authenticate first, so the crawl and the runtime probe both see
+            # the post-login bundles and functionality.
+            self._authenticate()
+            if self.auth_label == "unauthenticated" and \
+                    (self.headers or self.cookies):
+                self.auth_label = "authenticated (operator-supplied session)"
+            result["auth_scope"] = self.auth_label
+            self.progress.emit(f"[i] Scope: {self.auth_label}.\n")
+
             self.progress.emit("[*] Spidering the target for JavaScript "
                                "(in scope only)…\n")
             js_urls = self._spider()[:MAX_JS_FILES]
             self.progress.emit(f"[i] {len(js_urls)} JavaScript file(s) "
                                f"referenced.\n")
             if not js_urls:
-                self.finished.emit(result)
-                return
+                self.progress.emit("[i] No crawlable .js files — relying on "
+                                   "the runtime version check below.\n")
 
             # Fetch each file; detect libraries; accumulate the app's own JS
             # for the investigation grep.
             detected = {}            # library -> set(versions)
             where = {}               # (library,version) -> example url
+            proof = {}               # (library,version) -> {url, snippet}
             app_js_parts = []
             app_js_bytes = 0
             budget_hit = False
@@ -149,11 +211,22 @@ class _InvestigatorWorker(QObject):
                     # Detect over a bounded slice: library banners and VERSION
                     # markers sit near the top, and running the detector regexes
                     # over a multi-MB minified chunk risks pathological
-                    # backtracking.
-                    for lib, ver in db.detect(
+                    # backtracking (the gaps in each detector are bounded, so
+                    # this is linear and safe).
+                    for hit in db.detect_detailed(
                             url, body[:DETECT_SLICE_PER_FILE]):
+                        lib, ver = hit["library"], hit["version"]
                         detected.setdefault(lib, set()).add(ver)
                         where.setdefault((lib, ver), url)
+                        # Keep the strongest proof: a content match (with a
+                        # source snippet) beats a URL/filename-only match.
+                        key = (lib, ver)
+                        have = proof.get(key)
+                        if have is None or (hit["where"] == "content"
+                                            and have.get("where") != "content"):
+                            proof[key] = {"url": hit["proof_url"],
+                                          "snippet": hit["snippet"],
+                                          "where": hit["where"]}
                 except Exception:
                     # A single unparseable file must never abort the run.
                     pass
@@ -165,6 +238,48 @@ class _InvestigatorWorker(QObject):
                     "usage check to keep memory bounded.\n")
             app_js = "\n".join(app_js_parts)
             app_js_parts = None      # release the parts before investigating
+
+            # ── runtime version probe (the Wappalyzer-style ground truth) ──
+            # Read window.<lib>.version etc. from the live, authenticated page.
+            # Fills in versions the static crawl could not determine (Next.js
+            # is the headline case), corroborates ones it did, and can catch a
+            # library the crawl missed entirely. Degrades to nothing when the
+            # headless browser is unavailable.
+            runtime_versions = {}
+            if self.runtime:
+                try:
+                    from command_bridge.modules import js_runtime
+                    landing = (self.target if "://" in self.target
+                               else f"{self.scheme}://{self.target}")
+                    self.progress.emit(
+                        "[*] Reading library versions from the running page "
+                        "(runtime check)…\n")
+                    runtime_versions = js_runtime.probe_versions(
+                        landing, headers=self.headers, cookies=self.cookies,
+                        library_ids=None, report=self.progress.emit) or {}
+                except Exception as exc:            # noqa: BLE001
+                    self.progress.emit(f"    [i] runtime check skipped "
+                                       f"({type(exc).__name__}).\n")
+            for lib, ver in runtime_versions.items():
+                if not ver:
+                    continue
+                detected.setdefault(lib, set()).add(ver)
+                where.setdefault((lib, ver), f"{self.target} (runtime)")
+                proof.setdefault((lib, ver), {
+                    "url": landing if self.runtime else self.target,
+                    "snippet": f"window/runtime → {db.RUNTIME_PROBES.get(lib, '')}"
+                               f"  ⇒  \"{ver}\"",
+                    "where": "runtime"})
+                self.progress.emit(
+                    f"    [runtime] {lib} = {ver} (read from the live page)\n")
+
+            # If a real version was found for a library anywhere, drop the
+            # presence-only (empty) hit for it — otherwise a framework detected
+            # in one chunk without a version and in another WITH one would be
+            # listed twice (once as "version not determined").
+            for _lib, _vers in detected.items():
+                if len(_vers) > 1:
+                    _vers.discard("")
 
             if self.focus:
                 detected = {k: v for k, v in detected.items()
@@ -183,8 +298,15 @@ class _InvestigatorWorker(QObject):
             for lib in sorted(detected):
                 for ver in sorted(detected[lib], key=_safe_vtuple):
                     try:
-                        libraries.append(self._assess(
-                            lib, ver, where.get((lib, ver), ""), app_js))
+                        entry = self._assess(
+                            lib, ver, where.get((lib, ver), ""), app_js)
+                        pr = proof.get((lib, ver)) or {}
+                        entry["proof_url"] = pr.get("url", "")
+                        entry["proof_snippet"] = pr.get("snippet", "")
+                        entry["proof_where"] = pr.get("where", "")
+                        entry["auth_scope"] = self.auth_label
+                        entry["pages_crawled"] = len(js_urls)
+                        libraries.append(entry)
                     except Exception as e:                  # noqa: BLE001
                         # Never let one library's assessment take down the run.
                         self.progress.emit(
@@ -242,6 +364,51 @@ class _InvestigatorWorker(QObject):
 class JsInvestigatorMixin:
     """Web → JS Investigator button handler."""
 
+    def _jsinv_auth(self):
+        """Collect auth for the run, on the GUI thread, as plain data.
+
+        Returns (headers, cookies, authconfig). The authconfig (if any) is the
+        scanner's AuthConfig built from the Active Scan tab — the worker runs
+        the actual login in its own thread, so no network happens here. Reading
+        the widgets must happen on the GUI thread, which is why it is done here.
+        """
+        headers, cookies, authconfig = {}, {}, None
+        # Operator header/cookie box (shared with Coffee Break).
+        try:
+            from command_bridge.modules import header_injection
+            text = self.headers_input.toPlainText()
+            headers = dict(header_injection.parse(text))
+        except Exception:                                   # noqa: BLE001
+            headers = {}
+        # A Cookie: header in that box doubles as the session cookies.
+        for k in list(headers):
+            if k.lower() == "cookie":
+                for part in headers[k].split(";"):
+                    if "=" in part:
+                        n, _, v = part.partition("=")
+                        cookies[n.strip()] = v.strip()
+        # The Active Scan tab's auth, reused verbatim when it is set to log in.
+        try:
+            mode_combo = getattr(self, "as_auth_mode", None)
+            mode = mode_combo.currentData() if mode_combo is not None else "none"
+            if mode and mode != "none":
+                from command_bridge.modules.scanner.session import AuthConfig
+                from command_bridge.ui.tabs_scan import (_parse_cookies,
+                                                         _parse_headers)
+                authconfig = AuthConfig(
+                    mode,
+                    login_url=self.as_login_url.text().strip(),
+                    username=self.as_username.text().strip(),
+                    password=self.as_password.text(),
+                    check_url=self.as_check_url.text().strip(),
+                    logged_in_signature=self.as_signature.text().strip(),
+                    cookies=_parse_cookies(self.as_cookies.text()),
+                    headers=_parse_headers(self.as_headers.text()),
+                    name=self.as_username.text().strip() or "user")
+        except Exception:                                   # noqa: BLE001
+            authconfig = None
+        return headers, cookies, authconfig
+
     def _run_js_investigator_from_ui(self):
         """Read the library combo and start the investigation."""
         choice = ""
@@ -272,7 +439,10 @@ class JsInvestigatorMixin:
             + (f"  (focus: {focus_library})" if focus_library else "") + "\n")
         self.console.append_ansi("=" * 80 + "\n")
 
-        worker = _InvestigatorWorker(self.target, focus_library=focus_library)
+        headers, cookies, authconfig = self._jsinv_auth()
+        worker = _InvestigatorWorker(
+            self.target, focus_library=focus_library,
+            headers=headers, cookies=cookies, authconfig=authconfig)
         thread = QThread()
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -332,6 +502,22 @@ class JsInvestigatorMixin:
             self.console.append_ansi(
                 f"\n{'─' * 70}\n[*] {lib['library']} {version_text}\n"
                 f"    {lib['url']}\n")
+            # Version proof — the file and the exact text that establishes the
+            # version, ready to cite in a report ("the version is proven by …").
+            if lib.get("version") and lib.get("proof_url"):
+                self.console.append_ansi(
+                    f"    [PROOF]  version evidence — cite this in the report:\n"
+                    f"             File:    {lib['proof_url']}\n")
+                if lib.get("proof_where") in ("content", "runtime") \
+                        and lib.get("proof_snippet"):
+                    tag = ("Snippet" if lib.get("proof_where") == "content"
+                           else "Runtime")
+                    self.console.append_ansi(
+                        f"             {tag}: {lib['proof_snippet']}\n")
+                elif lib.get("proof_where") == "uri":
+                    self.console.append_ansi(
+                        "             (version taken from the file name/path "
+                        "above)\n")
             if lib.get("note"):
                 self.console.append_ansi(f"    [REVIEW]  {lib['note']}\n")
                 continue
@@ -361,17 +547,34 @@ class JsInvestigatorMixin:
                     for ev in v["evidence"][:3]:
                         self.console.append_ansi(f"           ↳ …{ev}…\n")
                 elif v["verdict"] == "not_observed":
+                    # NEVER shown as a clean tick: "not observed" is not "safe".
+                    # The sink simply was not seen in what was crawled, which
+                    # is scope- and auth-limited. The finding stands at the
+                    # CVE's own severity regardless.
+                    scope = lib.get("auth_scope", "unknown scope")
+                    pages = lib.get("pages_crawled", 0)
                     self.console.append_ansi(
-                        f"  [✔] Not observed — the vulnerable sink was not "
-                        f"found in the app's JS; verify manually.\n")
+                        f"  [REVIEW]  Vulnerable version present. The "
+                        f"vulnerable usage was NOT seen in the {pages} page(s) "
+                        f"crawled ({scope}) — this is NOT a clean result.\n"
+                        f"           Untested areas, including functionality "
+                        f"that only appears after authentication (e.g. file "
+                        f"upload), may still use it. Verify manually.\n")
                     if v["condition"]:
-                        self.console.append_ansi(f"           Would apply if: "
+                        self.console.append_ansi(f"           Applies where: "
                                                  f"{v['condition']}\n")
                 else:
                     self.console.append_ansi(
-                        f"  [REVIEW]  No auto-check for this one — review the "
-                        f"advisory against the app manually.\n")
+                        f"  [REVIEW]  Vulnerable version present; no auto-check "
+                        f"for this CVE — review the advisory against the app "
+                        f"manually. Not a clean result.\n")
+        scope = libs[0].get("auth_scope", "unknown") if libs else "unknown"
         self.console.append_ansi(
             f"\n{'=' * 80}\n[i] {len(libs)} library version(s), {total_vulns} "
-            f"CVE(s); {likely} flagged as likely-applicable. These are "
-            f"heuristics — confirm before reporting.\n{'=' * 80}\n")
+            f"CVE(s); {likely} with the vulnerable usage seen in the crawl. "
+            f"Scope: {scope}.\n"
+            f"[!] A vulnerable version is a finding even when its usage was not "
+            f"observed — 'not observed' means not seen in what was crawled, "
+            f"NOT confirmed safe. If the crawl was unauthenticated, re-run with "
+            f"a session so post-login functionality is covered. Confirm before "
+            f"reporting.\n{'=' * 80}\n")

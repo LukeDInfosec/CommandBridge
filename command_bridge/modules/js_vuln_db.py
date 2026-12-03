@@ -188,6 +188,22 @@ DETECTORS = {
     # an unknown version. That still puts them in the dropdown and tells the
     # tester the framework is in use, even when no CVE lookup is possible.
     "next.js": [
+        # Version-bearing first. Next sets window.next = { version, router,
+        # emitter, appDir, … } in a client chunk, and Terser does not mangle
+        # those property names by default, so the literal version survives in
+        # the bundle. These are anchored on Next-specific neighbours so a
+        # stray {version:"…"} from another library is not mistaken for Next's.
+        ("content", r"window\.next\s*=\s*\{" + _GAP
+         + r"version:\s*[\"'](\d+\.\d+\.\d+[^\"']*)"),
+        ("content", r"version:\s*[\"'](\d+\.\d+\.\d+[^\"']*)[\"']" + _GAP
+         + r"appDir"),
+        ("content", r"appDir[\"']?\s*:" + _GAP
+         + r"version:\s*[\"'](\d+\.\d+\.\d+[^\"']*)"),
+        ("content", r"__NEXT_VERSION__?[\"']?\s*[:=]\s*[\"']"
+         r"(\d+\.\d+\.\d+[^\"']*)"),
+        # Presence-only fallback: the framework is in use but the version is
+        # not in the assets (it is exposed at runtime as window.next.version,
+        # which is what a browser extension reads).
         ("uri", r"/_next/static/"),
         ("content", r"__NEXT_DATA__"),
         ("content", r"__next_f\b"),
@@ -278,6 +294,88 @@ OSV_PACKAGE = {
     "highcharts": "highcharts", "leaflet": "leaflet", "video.js": "video.js",
     "core-js": "core-js", "redux": "redux", "rxjs": "rxjs",
 }
+
+
+# ── 1b. RUNTIME version probes ───────────────────────────────────────────────
+#
+# A static fetch cannot read a version that only exists once the page's JS has
+# run (window.next.version is the obvious one). These are the expressions a
+# tester would type into the browser console, one per library, each returning
+# the version string or null. They are evaluated in the loaded page by a real
+# headless browser (see js_runtime.py) as a FALLBACK/corroboration when the
+# static crawl cannot determine a version. Each must be side-effect free and
+# must never throw out to the caller — js_runtime wraps them, but they are
+# written defensively anyway.
+#
+# Only accessors that are reliable in PRODUCTION builds are included; libraries
+# whose version is genuinely not exposed at runtime (Nuxt, Remix, SvelteKit,
+# Preact, Redux, RxJS, core-js, Modernizr) are deliberately absent and stay
+# presence-only.
+RUNTIME_PROBES = {
+    "jquery": "window.jQuery&&jQuery.fn&&jQuery.fn.jquery",
+    "jquery-ui": "window.jQuery&&jQuery.ui&&jQuery.ui.version",
+    "bootstrap":
+        "(window.bootstrap&&(bootstrap.Modal||bootstrap.Tooltip||bootstrap.Alert)"
+        "&&(bootstrap.Modal||bootstrap.Tooltip||bootstrap.Alert).VERSION)"
+        "||(window.jQuery&&jQuery.fn&&jQuery.fn.tooltip&&jQuery.fn.tooltip."
+        "Constructor&&jQuery.fn.tooltip.Constructor.VERSION)",
+    "angularjs": "window.angular&&angular.version&&angular.version.full",
+    # Angular 2+ stamps the version on the root component element.
+    "angular":
+        "(function(){var e=document.querySelector('[ng-version]');"
+        "return e?e.getAttribute('ng-version'):null;})()",
+    # React does not expose a global in production; the DevTools hook it
+    # registers does carry each renderer's version.
+    "react":
+        "(function(){try{var h=window.__REACT_DEVTOOLS_GLOBAL_HOOK__;"
+        "if(h&&h.renderers){for(var r of h.renderers.values()){"
+        "if(r&&r.version)return r.version;}}}catch(e){}"
+        "return (window.React&&React.version)||null;})()",
+    # Vue 2 is global; Vue 3 hangs the version off the mounted app instance.
+    "vue":
+        "(window.Vue&&Vue.version)||(function(){try{var e="
+        "document.querySelector('[data-v-app]')||document.getElementById('app');"
+        "return e&&e.__vue_app__&&e.__vue_app__.version;}catch(x){return null;}})()",
+    "next.js": "window.next&&next.version",
+    "lodash": "window._&&_.VERSION",
+    "underscore": "window._&&_.VERSION",
+    "moment": "window.moment&&moment.version",
+    "d3": "window.d3&&d3.version",
+    "three.js": "window.THREE&&THREE.REVISION",
+    "handlebars": "window.Handlebars&&Handlebars.VERSION",
+    "backbone": "window.Backbone&&Backbone.VERSION",
+    "knockout": "window.ko&&ko.version",
+    "ember": "window.Ember&&Ember.VERSION",
+    "dompurify": "window.DOMPurify&&DOMPurify.version",
+    "axios": "window.axios&&axios.VERSION",
+    "swiper": "window.Swiper&&Swiper.version",
+    "chart.js": "window.Chart&&Chart.version",
+    "gsap": "window.gsap&&gsap.version",
+    "highcharts": "window.Highcharts&&Highcharts.version",
+    "leaflet": "window.L&&L.version",
+    "video.js": "window.videojs&&videojs.VERSION",
+    "ckeditor": "window.CKEDITOR&&CKEDITOR.version",
+    "tinymce":
+        "window.tinymce&&(tinymce.majorVersion+'.'+tinymce.minorVersion)",
+    "popper":
+        "(window.Popper&&Popper.version)||(window.Popper&&Popper.default&&"
+        "Popper.default.version)",
+    "mootools": "window.MooTools&&MooTools.version",
+    "prototype": "window.Prototype&&Prototype.Version",
+}
+
+
+def runtime_probe_expressions(library_ids=None):
+    """{library_id: expression} for the libraries to probe at runtime.
+
+    With no argument, every library that has a runtime accessor. Given a set of
+    ids, only those that have one — so the caller can probe just what the static
+    pass detected, or everything to catch libraries the crawl missed.
+    """
+    if library_ids is None:
+        return dict(RUNTIME_PROBES)
+    want = {str(x).lower() for x in library_ids}
+    return {k: v for k, v in RUNTIME_PROBES.items() if k in want}
 
 
 # ── 2. Bundled vulnerabilities (offline baseline) ────────────────────────────
@@ -472,24 +570,61 @@ INVESTIGATION = {
 
 # ── detection ────────────────────────────────────────────────────────────────
 
-def detect(url: str, content: str):
-    """Return [(library, version)] found in one JS file (url + source)."""
+def _snippet(hay, start, end, pad=60):
+    """A short, single-line window of `hay` around [start:end), for evidence.
+
+    This is the text a tester pastes into a report to prove the version is in
+    the file. Whitespace (including the absent newlines of a minified bundle)
+    is collapsed so the snippet is readable.
+    """
+    a = max(0, start - pad)
+    b = min(len(hay), end + pad)
+    frag = hay[a:b]
+    frag = re.sub(r"\s+", " ", frag).strip()
+    return (("…" if a > 0 else "") + frag + ("…" if b < len(hay) else ""))
+
+
+def detect_detailed(url: str, content: str):
+    """Like detect(), but with the proof for each hit.
+
+    Returns a list of dicts: {library, version, where ("content"/"uri"),
+    snippet, proof_url}. `snippet` is the exact matched text in context, and
+    `proof_url` is the file it was found in — together they are the evidence a
+    report needs to show a given version is really served by the target.
+    """
     content = content or ""
     url = url or ""
-    found = {}
+    out = []
+    seen = set()
     for library, rules in DETECTORS.items():
-        # Content detectors are more reliable than filename ones.
+        if library in seen:
+            continue
         for where, pattern in rules:
             hay = content if where == "content" else url
             m = re.search(pattern, hay, re.I)
-            if m:
-                # A presence-only detector (no capture group) reports the
-                # library with no version — e.g. Next.js, whose version is
-                # not exposed in the client bundle. Downstream skips the CVE
-                # lookup for a version-less hit but still surfaces the library.
-                found[library] = m.group(1) if m.re.groups else ""
-                break
-    return list(found.items())
+            if not m:
+                continue
+            # A presence-only detector (no capture group) reports the library
+            # with no version — some frameworks (Next.js, Nuxt …) only expose
+            # it at runtime. A version-bearing rule is tried first, so this is
+            # the fallback when no version literal is in the assets.
+            version = m.group(1) if m.re.groups else ""
+            out.append({
+                "library": library,
+                "version": version,
+                "where": where,
+                "snippet": (_snippet(hay, *m.span())
+                            if where == "content" else url),
+                "proof_url": url,
+            })
+            seen.add(library)
+            break
+    return out
+
+
+def detect(url: str, content: str):
+    """Return [(library, version)] found in one JS file (url + source)."""
+    return [(d["library"], d["version"]) for d in detect_detailed(url, content)]
 
 
 def bundled_vulns(library: str, version: str):
