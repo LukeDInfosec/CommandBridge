@@ -125,7 +125,9 @@ def main():
     result_box = {}
     finished = {"done": False}
 
-    worker = ji._InvestigatorWorker(base, use_osv=False)
+    # runtime=False keeps this test static-only, fast and deterministic; the
+    # runtime browser probe has its own test (test_js_runtime.py).
+    worker = ji._InvestigatorWorker(base, use_osv=False, runtime=False)
     thread = QThread()
     worker.moveToThread(thread)
 
