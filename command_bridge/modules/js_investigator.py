@@ -364,34 +364,41 @@ class _InvestigatorWorker(QObject):
 class JsInvestigatorMixin:
     """Web → JS Investigator button handler."""
 
-    def _jsinv_auth(self):
+    def _jsinv_auth(self, scope=None):
         """Collect auth for the run, on the GUI thread, as plain data.
 
-        Returns (headers, cookies, authconfig). The authconfig (if any) is the
-        scanner's AuthConfig built from the Active Scan tab — the worker runs
-        the actual login in its own thread, so no network happens here. Reading
-        the widgets must happen on the GUI thread, which is why it is done here.
+        `scope` is one of _JSINV_SCOPES (or None = behave as before, using
+        whatever is configured). Returns (headers, cookies, authconfig). The
+        authconfig (if any) is the scanner's AuthConfig built from the Active
+        Scan tab — the worker runs the actual login in its own thread, so no
+        network happens here. Reading the widgets must happen on the GUI
+        thread, which is why it is done here.
         """
         headers, cookies, authconfig = {}, {}, None
+        want_headers = scope is None or "header/cookie" in (scope or "")
+        want_login = scope is None or "Active Scan" in (scope or "")
+        if scope and scope.startswith("Unauthenticated"):
+            return {}, {}, None
         # Operator header/cookie box (shared with Coffee Break).
-        try:
-            from command_bridge.modules import header_injection
-            text = self.headers_input.toPlainText()
-            headers = dict(header_injection.parse(text))
-        except Exception:                                   # noqa: BLE001
-            headers = {}
-        # A Cookie: header in that box doubles as the session cookies.
-        for k in list(headers):
-            if k.lower() == "cookie":
-                for part in headers[k].split(";"):
-                    if "=" in part:
-                        n, _, v = part.partition("=")
-                        cookies[n.strip()] = v.strip()
+        if want_headers:
+            try:
+                from command_bridge.modules import header_injection
+                text = self.headers_input.toPlainText()
+                headers = dict(header_injection.parse(text))
+            except Exception:                               # noqa: BLE001
+                headers = {}
+            # A Cookie: header in that box doubles as the session cookies.
+            for k in list(headers):
+                if k.lower() == "cookie":
+                    for part in headers[k].split(";"):
+                        if "=" in part:
+                            n, _, v = part.partition("=")
+                            cookies[n.strip()] = v.strip()
         # The Active Scan tab's auth, reused verbatim when it is set to log in.
         try:
             mode_combo = getattr(self, "as_auth_mode", None)
             mode = mode_combo.currentData() if mode_combo is not None else "none"
-            if mode and mode != "none":
+            if want_login and mode and mode != "none":
                 from command_bridge.modules.scanner.session import AuthConfig
                 from command_bridge.ui.tabs_scan import (_parse_cookies,
                                                          _parse_headers)
@@ -409,17 +416,43 @@ class JsInvestigatorMixin:
             authconfig = None
         return headers, cookies, authconfig
 
+    #: The scope options offered when Investigate is clicked.
+    _JSINV_SCOPES = ("Unauthenticated (anonymous)",
+                     "Authenticated — use the header/cookie box",
+                     "Authenticated — use the Active Scan login")
+
     def _run_js_investigator_from_ui(self):
-        """Read the library combo and start the investigation."""
+        """Read the library combo, ASK which auth scope to run as, and start."""
+        from PyQt6.QtWidgets import QInputDialog
         choice = ""
         combo = getattr(self, "jsinv_combo", None)
         if combo is not None:
             choice = combo.currentText().strip()
         focus = None if (not choice or choice.lower() == "all libraries") \
             else choice.lower()
-        self.run_js_investigator(focus_library=focus)
 
-    def run_js_investigator(self, focus_library=None):
+        # Decide the default scope from what is actually configured.
+        default_idx = 0
+        try:
+            mode = getattr(self, "as_auth_mode", None)
+            if mode is not None and mode.currentData() not in (None, "none"):
+                default_idx = 2
+            elif self.headers_input.toPlainText().strip():
+                default_idx = 1
+        except Exception:                                   # noqa: BLE001
+            pass
+
+        scope, ok = QInputDialog.getItem(
+            self, "JS Investigator — scope",
+            "Run the investigation as:\n\n"
+            "An app often serves different JavaScript — and different "
+            "functionality — once logged in. Pick the perspective to test.",
+            list(self._JSINV_SCOPES), default_idx, False)
+        if not ok:
+            return
+        self.run_js_investigator(focus_library=focus, scope=scope)
+
+    def run_js_investigator(self, focus_library=None, scope=None):
         if not getattr(self, "target", ""):
             self.show_themed_message(
                 "No Target", "Set a target in the Target Setup tab first.",
@@ -439,7 +472,7 @@ class JsInvestigatorMixin:
             + (f"  (focus: {focus_library})" if focus_library else "") + "\n")
         self.console.append_ansi("=" * 80 + "\n")
 
-        headers, cookies, authconfig = self._jsinv_auth()
+        headers, cookies, authconfig = self._jsinv_auth(scope)
         worker = _InvestigatorWorker(
             self.target, focus_library=focus_library,
             headers=headers, cookies=cookies, authconfig=authconfig)
@@ -518,12 +551,29 @@ class JsInvestigatorMixin:
                     self.console.append_ansi(
                         "             (version taken from the file name/path "
                         "above)\n")
+            # Authoritative advisory pages for the exact version — OSV (queried
+            # live below) can lag Snyk/vendor DBs, so always hand the tester the
+            # links to confirm the complete list.
+            if lib.get("version"):
+                try:
+                    links = db.advisory_links(lib["library"], lib["version"])
+                    self.console.append_ansi(
+                        "    [LINKS]  cross-check the full advisory list "
+                        "(OSV can lag these):\n")
+                    for label, url in links:
+                        self.console.append_ansi(
+                            f"             {label}: {url}\n")
+                except Exception:                           # noqa: BLE001
+                    pass
             if lib.get("note"):
                 self.console.append_ansi(f"    [REVIEW]  {lib['note']}\n")
                 continue
             if not lib["vulns"]:
-                self.console.append_ansi("    [✔] No known CVEs for this "
-                                         "version.\n")
+                self.console.append_ansi(
+                    "    [REVIEW]  No CVEs returned by the live OSV query for "
+                    "this version — this is NOT a clean bill. Confirm against "
+                    "the advisory links above (OSV may not have ingested the "
+                    "latest yet).\n")
                 continue
             for v in sorted(lib["vulns"],
                             key=lambda x: {"CRITICAL": 0, "HIGH": 1,

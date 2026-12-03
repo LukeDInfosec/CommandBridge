@@ -26,6 +26,7 @@ advisory text for manual review.
 from __future__ import annotations
 
 import re
+import urllib.parse
 
 
 # ── version helpers ──────────────────────────────────────────────────────────
@@ -676,6 +677,80 @@ def library_names():
 OSV_ENDPOINT = "https://api.osv.dev/v1/query"
 
 
+def advisory_links(library, version):
+    """Authoritative advisory pages for an exact library version.
+
+    OSV (which this tool queries live) can lag vendor databases, so the output
+    always hands the tester the Snyk and OSV pages for the exact version to
+    cross-check against — a quick way to catch anything the live query had not
+    yet ingested. Returns [(label, url)], npm package names only.
+    """
+    pkg = OSV_PACKAGE.get(library, library)
+    enc = urllib.parse.quote(pkg, safe="@/")
+    links = [
+        ("Snyk", f"https://security.snyk.io/package/npm/{enc}/{version}"),
+        ("OSV", f"https://osv.dev/list?ecosystem=npm&q={urllib.parse.quote(pkg)}"),
+        ("GitHub advisories",
+         f"https://github.com/advisories?query=ecosystem%3Anpm+"
+         f"{urllib.parse.quote(pkg)}"),
+    ]
+    return links
+
+
+def _cvss_base_score(vector):
+    """Compute a CVSS v3.x base score from its vector string, or None.
+
+    Deterministic per the CVSS 3.1 spec, so a record that ships only a vector
+    (most CVE-sourced OSV entries) still yields a real High/Critical rather
+    than being dropped to a default. Metrics beyond Base are ignored.
+    """
+    try:
+        parts = dict(p.split(":", 1) for p in vector.split("/") if ":" in p)
+    except Exception:                                   # noqa: BLE001
+        return None
+    if "AV" not in parts or "C" not in parts:
+        return None
+    av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}.get(parts.get("AV"))
+    ac = {"L": 0.77, "H": 0.44}.get(parts.get("AC"))
+    ui = {"N": 0.85, "R": 0.62}.get(parts.get("UI"))
+    scope_changed = parts.get("S") == "C"
+    pr_map = ({"N": 0.85, "L": 0.68, "H": 0.5} if scope_changed
+              else {"N": 0.85, "L": 0.62, "H": 0.27})
+    pr = pr_map.get(parts.get("PR"))
+    cia = {"H": 0.56, "L": 0.22, "N": 0.0}
+    try:
+        c, i, a = cia[parts["C"]], cia[parts["I"]], cia[parts["A"]]
+    except Exception:                                   # noqa: BLE001
+        return None
+    if None in (av, ac, ui, pr):
+        return None
+    iss = 1 - (1 - c) * (1 - i) * (1 - a)
+    if scope_changed:
+        impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15
+    else:
+        impact = 6.42 * iss
+    if impact <= 0:
+        return 0.0
+    exploit = 8.22 * av * ac * pr * ui
+    raw = (1.08 if scope_changed else 1.0) * (impact + exploit)
+    import math
+    return min(round(math.ceil(raw * 10) / 10, 1), 10.0)
+
+
+def _score_to_severity(score):
+    if score is None:
+        return ""
+    if score >= 9.0:
+        return "CRITICAL"
+    if score >= 7.0:
+        return "HIGH"
+    if score >= 4.0:
+        return "MEDIUM"
+    if score > 0:
+        return "LOW"
+    return ""
+
+
 def _osv_severity(advisory):
     """Best-effort severity label from an OSV record."""
     # OSV 'database_specific.severity' (GHSA) is a clean label when present.
@@ -683,13 +758,17 @@ def _osv_severity(advisory):
     sev = (ds.get("severity") or "").upper()
     if sev in ("CRITICAL", "HIGH", "MEDIUM", "MODERATE", "LOW"):
         return "MEDIUM" if sev == "MODERATE" else sev
-    # Else derive from a CVSS vector's base score if we can find one.
+    # Else compute the base score from a CVSS vector (v3/v4). Take the worst.
+    best = None
     for s in advisory.get("severity") or []:
-        score = s.get("score", "")
-        m = re.search(r"/A:[NLH]", score)  # it's a vector, not a number
-        if m:
-            return "HIGH"  # vector present but unscored → treat as notable
-    return ""
+        score = _cvss_base_score(str(s.get("score", "")))
+        if score is not None and (best is None or score > best):
+            best = score
+    label = _score_to_severity(best)
+    if label:
+        return label
+    # A vector we could not parse at all (e.g. CVSS v4 only) is still notable.
+    return "MEDIUM" if (advisory.get("severity")) else ""
 
 
 def osv_query(package: str, version: str, timeout=15):
