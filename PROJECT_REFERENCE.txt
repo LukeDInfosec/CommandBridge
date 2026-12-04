@@ -19,6 +19,56 @@ HOW TO USE THIS FILE
  CHANGELOG (most recent first)
 ================================================================================
 
+## 2026-12-04 — JS INVESTIGATOR: SCAN CSS + INLINE HTML BANNERS (6.12.33)
+
+Reported miss: Bootstrap v3.1.1 disclosed in bootstrap.min.css's banner, under
+a /admin/vendor/bower/bootstrap/dist/css/ path with no version in the file
+name — not reported (and Wappalyzer missed it too). Cause: the Investigator
+only ever COLLECTED and SCANNED .js files, so CSS-disclosed versions were
+invisible. Fixed for all libraries, not just Bootstrap:
+
+ - js_analysis.py: new CSS_LINK_RE / CSS_REF_RE (stylesheet <link href> and
+   generic .css references).
+ - js_investigator._spider: collects CSS URLs as well as JS, keeps .css in the
+   asset filter, and runs detect_detailed over each crawled HTML page BODY too
+   (inline banners / generator tags), merged in run() via self._inline_hits.
+ - Fetch loop scans CSS for its version banner but keeps CSS OUT of the JS
+   sink-usage grep corpus (a stylesheet has no JS sinks).
+ - js_vuln_db.py: added CSS-shipped library detectors (Bootstrap already
+   matched its banner; added Font Awesome, Bulma, Foundation, Animate.css,
+   normalize.css, Tailwind) with npm OSV_PACKAGE mappings. Any library whose
+   banner we match is now caught whether it ships in .js, .css or inline HTML.
+
+Verified end to end: test_js_investigator serves bootstrap.min.css (banner
+only, versionless path) and asserts Bootstrap 3.1.1 is reported with the .css
+file as proof (17 checks). Full suite green.
+
+
+## 2026-12-03 — JS INVESTIGATOR: SCOPE PROMPT + CVE COVERAGE (6.12.32)
+
+ - Investigate now ASKS for the auth scope before running (QInputDialog):
+   Unauthenticated / header+cookie box / Active Scan login. Default is
+   whatever is configured. It no longer silently runs unauthenticated.
+   (_run_js_investigator_from_ui → run_js_investigator(scope) →
+   _jsinv_auth(scope) honours the choice.)
+ - OSV severity now parsed from CVSS vectors. Most CVE-sourced OSV records
+   carry only a CVSS vector (no clean label); _cvss_base_score() computes the
+   CVSS 3.1 base score from the vector and _score_to_severity() maps it, so
+   High/Critical (e.g. request-smuggling) are labelled correctly instead of
+   defaulting. A clean GHSA database_specific.severity still wins when present.
+ - Authoritative cross-check links. OSV (queried live) can lag Snyk/vendor
+   databases, so every detected version now prints Snyk + OSV + GitHub-advisory
+   links for the exact npm version ([LINKS], info-coloured in the console), and
+   "no CVEs from OSV" is shown as [REVIEW] ("NOT a clean bill — confirm against
+   the links"), never a green tick. db.advisory_links(library, version).
+ - Tests: test_js_vuln_db gains CVSS-severity and link checks (37 total).
+
+Note on coverage: the tool queries OSV.dev live (which aggregates GHSA/CVE).
+Snyk's own database sometimes lists advisories OSV has not yet ingested, which
+is why a version can show more on Snyk than the live query returns — the
+cross-check links exist precisely so the tester always sees the full list.
+
+
 ## 2026-12-03 — JS INVESTIGATOR: RUNTIME VERSIONS + AUTH SCOPE (6.12.31)
 
 Two big capabilities so the Investigator stops missing CVEs and stops signing
