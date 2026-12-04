@@ -19,6 +19,22 @@ HOW TO USE THIS FILE
  CHANGELOG (most recent first)
 ================================================================================
 
+## 2026-12-04 — ASYNC PLAYWRIGHT CHILD + SUMMARY SEPARATORS (6.12.39)
+
+ - Runtime probe still failed with "'PlaywrightContextManager' object has no
+   attribute '_playwright'" even via .start(): that masking lives INSIDE the
+   sync context manager's own error handler, so the true cause never surfaced.
+   _js_runtime_child.py now uses the ASYNC Playwright API via asyncio.run()
+   (async_playwright has no such masking). On failure it reports the real error
+   plus a short traceback tail (surfaced by js_runtime/probe_versions), and
+   hints to run `python3 -m playwright install chromium` when the browser is
+   missing for that Python. If the masking was the whole problem, the async
+   path simply works.
+ - Report summary: a horizontal rule now separates each library's CVE list from
+   its Snyk/OSV references, and blocks are spaced, so each is easy to read and
+   lift into a report.
+
+
 ## 2026-12-04 — SUMMARY: ENDPOINT IN HEADER + SNYK/OSV REFERENCE (6.12.38)
 
 Per-library block refined: the endpoint is no longer repeated on every CVE
