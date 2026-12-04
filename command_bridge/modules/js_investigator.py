@@ -798,13 +798,32 @@ class JsInvestigatorMixin:
                 f"Latest Version: {latest}\n"
                 f"Detected Endpoint: {endpoint_label}\n\n")
 
-            printed_any = False
+            # One line per UNIQUE CVE. OSV returns overlapping advisories (one
+            # record lists CVE-2021-41182/41183/41184 together, and there are
+            # standalone records for 41183 and 41184), which otherwise repeats
+            # the same CVE. Collapse to each distinct id once, keeping the most
+            # specific vulnerability type seen for it.
+            cve_types = {}          # cve id -> type (insertion ordered)
+            advisory_rows = []      # advisories with no CVE id of their own
             for e in entries:
                 for v in (e.get("vulns") or []):
-                    cve = ", ".join(v["cves"]) if v["cves"] else "(advisory)"
                     vtype = db.cve_type(v.get("summary", "")) or "see advisory"
-                    self.console.append_ansi(f"{cve} | {vtype} |\n")
-                    printed_any = True
+                    ids = [c for c in (v.get("cves") or []) if c]
+                    if not ids:
+                        advisory_rows.append(vtype)
+                        continue
+                    for cid in ids:
+                        if cid not in cve_types or (
+                                cve_types[cid] == "see advisory"
+                                and vtype != "see advisory"):
+                            cve_types[cid] = vtype
+            printed_any = False
+            for cid, vtype in cve_types.items():
+                self.console.append_ansi(f"{cid} | {vtype} |\n")
+                printed_any = True
+            for vtype in advisory_rows:
+                self.console.append_ansi(f"(advisory) | {vtype} |\n")
+                printed_any = True
             if not printed_any:
                 note = ("version not determined" if ver == "unknown"
                         else "Outdated — no known CVE from the live query; "
