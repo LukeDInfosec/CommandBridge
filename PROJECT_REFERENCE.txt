@@ -19,6 +19,63 @@ HOW TO USE THIS FILE
  CHANGELOG (most recent first)
 ================================================================================
 
+## 2026-12-04 — SUMMARY: ENDPOINT IN HEADER + SNYK/OSV REFERENCE (6.12.38)
+
+Per-library block refined: the endpoint is no longer repeated on every CVE
+line — it moves into the header, and each CVE line is just "CVE | type |".
+Added external reference links for the report.
+
+    Vulnerable Software: Bootstrap V3.1.1
+    Latest Version: 5.3.9
+    Detected Endpoint: https://…/bootstrap.min.css
+
+    CVE-2018-20676 | XSS |
+    CVE-2018-14040 | XSS |
+    CVE-2016-10735 | XSS |
+
+    Snyk Reference: https://security.snyk.io/package/npm/bootstrap/3.1.1
+    OSV Reference:  https://osv.dev/list?ecosystem=npm&q=bootstrap
+
+A runtime/console-detected endpoint is labelled "(read live via console)".
+
+
+## 2026-12-04 — SUMMARY GROUPED PER LIBRARY + DISPLAY NAMES (6.12.37)
+
+Report summary reshaped from a flat table (which repeated library/version/
+latest on every CVE row) into per-library blocks:
+
+    Vulnerable Software: Bootstrap V3.1.1
+    Latest Version: 5.3.9
+
+    <endpoint> | CVE-2018-20676 | XSS |
+    <endpoint> | CVE-2019-8331 | XSS |
+    …
+
+_jsinv_print_table groups reported entries by (library, detected version),
+prints the header once, then one line per CVE (endpoint | CVE | type). An
+outdated-but-no-CVE block prints a single "— | no known CVE …" line. Added
+_JSINV_DISPLAY so names read correctly in the report (jquery → jQuery, next.js
+→ Next.js, font-awesome → Font Awesome, …) instead of naive capitalisation.
+
+
+## 2026-12-04 — UNMASK THE REAL PLAYWRIGHT STARTUP ERROR (6.12.36)
+
+The subprocess child still reported
+"AttributeError: 'PlaywrightContextManager' object has no attribute
+'_playwright'". That is the `with sync_playwright() as pw:` context manager
+MASKING the true startup failure (its __exit__ touches self._playwright, which
+was never set when start-up failed). The real cause is almost always that the
+Chromium browser is not installed for Playwright, or the driver cannot start.
+
+_js_runtime_child.py now uses sync_playwright().start() / .stop() instead of
+`with`, and wraps start, chromium.launch and the page steps separately, so the
+true message surfaces — e.g. "could not launch Chromium: Executable doesn't
+exist … — the Chromium browser is not installed for Playwright; run:
+playwright install chromium". If the masking was the whole problem on a given
+install, .start() simply works. Behaviour and the probe output are otherwise
+unchanged.
+
+
 ## 2026-12-04 — RUNTIME PROBE RUNS IN A SUBPROCESS (no freeze) (6.12.35)
 
 The runtime version check was raising AttributeError on a user's Kali and —
