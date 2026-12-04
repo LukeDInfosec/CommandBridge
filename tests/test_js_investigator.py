@@ -49,11 +49,19 @@ _NASTY = ("react angular lodash underscore handlebars moment version VERSION "
           "__NEXT_DATA__ ") * 4000
 
 _INDEX = ("<html><head>"
+          "<link rel='stylesheet' "
+          "href='/admin/vendor/bower/bootstrap/dist/css/bootstrap.min.css'>"
           "<script src='/_next/static/chunks/main-deadbeef.js'></script>"
           "<script src='/_next/static/chunks/webpack-cafef00d.js'></script>"
           "<script src='/vendor.js'></script>"
           "<script src='/app.js'></script>"
           "</head><body>ok</body></html>")
+
+# Bootstrap discloses its version ONLY in the CSS banner, under a bower/ path
+# with no version in the file name — the exact miss reported from a real test.
+_BOOTSTRAP_CSS = ("/*!\n * Bootstrap v3.1.1 (http://getbootstrap.com)\n"
+                  " * Copyright 2011-2014 Twitter, Inc.\n */\n"
+                  ".x{color:red}")
 
 # The framework chunk that carries the inlined version the way a real build
 # does — window.next = { …, version:"15.5.28", appDir:… }.
@@ -77,6 +85,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/?"):
             self._send(_INDEX, "text/html")
+        elif self.path.endswith("bootstrap.min.css"):
+            self._send(_BOOTSTRAP_CSS, "text/css")
         elif self.path.endswith("main-deadbeef.js"):
             self._send(_NASTY, "application/javascript")
         elif self.path.endswith("webpack-cafef00d.js"):
@@ -187,6 +197,12 @@ def main():
     jq = next((l for l in libraries if l["library"] == "jquery"), {})
     check("jQuery's version proof names the vendor file",
           "vendor.js" in (jq.get("proof_url") or ""))
+    # The reported miss: Bootstrap 3.1.1, disclosed only in a CSS banner.
+    bs = next((l for l in libraries if l["library"] == "bootstrap"), {})
+    check("Bootstrap was fingerprinted from the CSS banner", bool(bs))
+    check("   at the version in the banner", bs.get("version"), "3.1.1")
+    check("   citing the .css file as proof",
+          "bootstrap.min.css" in (bs.get("proof_url") or ""))
     check("no error was raised during the run",
           result_box.get("error", ""), "")
 
