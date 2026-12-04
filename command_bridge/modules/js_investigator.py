@@ -333,6 +333,9 @@ class _InvestigatorWorker(QObject):
 
             libraries = []
             for lib in sorted(detected):
+                # The current release, once per library, to decide 'outdated'.
+                latest = db.latest_version(lib)
+                version_count = len([v for v in detected[lib] if v])
                 for ver in sorted(detected[lib], key=_safe_vtuple):
                     try:
                         entry = self._assess(
@@ -343,6 +346,12 @@ class _InvestigatorWorker(QObject):
                         entry["proof_where"] = pr.get("where", "")
                         entry["auth_scope"] = self.auth_label
                         entry["pages_crawled"] = len(js_urls)
+                        entry["latest"] = latest
+                        entry["outdated"] = bool(ver) and db.is_outdated(
+                            ver, latest)
+                        # How many distinct versions of this library we saw —
+                        # drives the "Multiple versions found" reporting.
+                        entry["sibling_versions"] = version_count
                         libraries.append(entry)
                     except Exception as e:                  # noqa: BLE001
                         # Never let one library's assessment take down the run.
@@ -566,102 +575,194 @@ class JsInvestigatorMixin:
 
         _tag = {"CRITICAL": "[CRITICAL]", "HIGH": "[HIGH]",
                 "MEDIUM": "[MEDIUM]", "LOW": "[LOW]", "": "[MEDIUM]"}
-        total_vulns = likely = 0
+
+        # Group every detected version under its library so multiple versions
+        # of the same library are reported together.
+        by_lib = {}
         for lib in libs:
-            version_text = lib["version"] or "(version not determined)"
-            self.console.append_ansi(
-                f"\n{'─' * 70}\n[*] {lib['library']} {version_text}\n"
-                f"    {lib['url']}\n")
-            # Version proof — the file and the exact text that establishes the
-            # version, ready to cite in a report ("the version is proven by …").
-            if lib.get("version") and lib.get("proof_url"):
+            by_lib.setdefault(lib["library"], []).append(lib)
+
+        def _reportable(e):
+            # The point of the tool: outdated and/or vulnerable only. A library
+            # on its latest release with no CVEs is NOT reported. A version we
+            # could not judge (unknown version, or npm unreachable) is surfaced
+            # as review rather than silently dropped.
+            if e.get("note"):
+                return True                      # presence-only: can't judge
+            if e.get("vulns"):
+                return True
+            if e.get("outdated"):
+                return True
+            if e.get("version") and not e.get("latest"):
+                return True                      # latest unknown → surface it
+            return False
+
+        reported = []        # entries that make the report
+        up_to_date = []      # current & clean, mentioned but not reported
+        for library, entries in sorted(by_lib.items()):
+            latest = next((e.get("latest") for e in entries
+                           if e.get("latest")), "")
+            versions = [e for e in entries if e.get("version")]
+            multi = len({e["version"] for e in versions}) > 1
+
+            header = f"\n{'─' * 70}\n[*] {library}"
+            if latest:
+                header += f"   (latest release: {latest})"
+            self.console.append_ansi(header + "\n")
+
+            if multi:
+                # The case the user asked for explicitly: more than one version
+                # of the same library is present. List each with its source.
                 self.console.append_ansi(
-                    f"    [PROOF]  version evidence — cite this in the report:\n"
-                    f"             File:    {lib['proof_url']}\n")
-                if lib.get("proof_where") in ("content", "runtime") \
-                        and lib.get("proof_snippet"):
-                    tag = ("Snippet" if lib.get("proof_where") == "content"
-                           else "Runtime")
+                    f"    [!] Multiple versions of {library} found "
+                    f"({len({e['version'] for e in versions})}):\n")
+                for i, e in enumerate(sorted(
+                        versions, key=lambda x: x["version"]), 1):
+                    src = ("Console/runtime" if e.get("proof_where") == "runtime"
+                           else "File")
                     self.console.append_ansi(
-                        f"             {tag}: {lib['proof_snippet']}\n")
-                elif lib.get("proof_where") == "uri":
-                    self.console.append_ansi(
-                        "             (version taken from the file name/path "
-                        "above)\n")
-            # Authoritative advisory pages for the exact version — OSV (queried
-            # live below) can lag Snyk/vendor DBs, so always hand the tester the
-            # links to confirm the complete list.
-            if lib.get("version"):
-                try:
-                    links = db.advisory_links(lib["library"], lib["version"])
-                    self.console.append_ansi(
-                        "    [LINKS]  cross-check the full advisory list "
-                        "(OSV can lag these):\n")
-                    for label, url in links:
+                        f"        #{i}  {e['version']}  —  {src}: "
+                        f"{e.get('proof_url', '')}\n")
+                    if e.get("proof_snippet"):
                         self.console.append_ansi(
-                            f"             {label}: {url}\n")
-                except Exception:                           # noqa: BLE001
-                    pass
-            if lib.get("note"):
-                self.console.append_ansi(f"    [REVIEW]  {lib['note']}\n")
-                continue
-            if not lib["vulns"]:
-                self.console.append_ansi(
-                    "    [REVIEW]  No CVEs returned by the live OSV query for "
-                    "this version — this is NOT a clean bill. Confirm against "
-                    "the advisory links above (OSV may not have ingested the "
-                    "latest yet).\n")
-                continue
-            for v in sorted(lib["vulns"],
-                            key=lambda x: {"CRITICAL": 0, "HIGH": 1,
-                                           "MEDIUM": 2, "LOW": 3}.get(
-                                               x["severity"], 2)):
-                total_vulns += 1
-                ids = ", ".join(v["cves"]) if v["cves"] else "(advisory)"
-                self.console.append_ansi(
-                    f"\n  {_tag.get(v['severity'], '[MEDIUM]')}  {ids}"
-                    f"  ({v['source']})\n")
-                if v["summary"]:
-                    self.console.append_ansi(f"           {v['summary']}\n")
-                if v["verdict"] == "likely":
-                    likely += 1
-                    self.console.append_ansi(
-                        f"  [✖] LIKELY APPLIES — the vulnerable usage was found "
-                        f"in this app's JavaScript.\n")
-                    if v["condition"]:
-                        self.console.append_ansi(f"           Condition: "
-                                                 f"{v['condition']}\n")
-                    for ev in v["evidence"][:3]:
-                        self.console.append_ansi(f"           ↳ …{ev}…\n")
-                elif v["verdict"] == "not_observed":
-                    # NEVER shown as a clean tick: "not observed" is not "safe".
-                    # The sink simply was not seen in what was crawled, which
-                    # is scope- and auth-limited. The finding stands at the
-                    # CVE's own severity regardless.
-                    scope = lib.get("auth_scope", "unknown scope")
-                    pages = lib.get("pages_crawled", 0)
-                    self.console.append_ansi(
-                        f"  [REVIEW]  Vulnerable version present. The "
-                        f"vulnerable usage was NOT seen in the {pages} page(s) "
-                        f"crawled ({scope}) — this is NOT a clean result.\n"
-                        f"           Untested areas, including functionality "
-                        f"that only appears after authentication (e.g. file "
-                        f"upload), may still use it. Verify manually.\n")
-                    if v["condition"]:
-                        self.console.append_ansi(f"           Applies where: "
-                                                 f"{v['condition']}\n")
-                else:
-                    self.console.append_ansi(
-                        f"  [REVIEW]  Vulnerable version present; no auto-check "
-                        f"for this CVE — review the advisory against the app "
-                        f"manually. Not a clean result.\n")
-        scope = libs[0].get("auth_scope", "unknown") if libs else "unknown"
+                            f"              {e['proof_snippet']}\n")
+
+            for e in sorted(entries, key=lambda x: x.get("version") or ""):
+                self._jsinv_report_entry(e, _tag, reported, up_to_date)
+
+        # The copy-paste summary table for the report.
+        self._jsinv_print_table(reported)
+
+        scope = libs[0].get("auth_scope", "unknown")
+        if up_to_date:
+            names = ", ".join(sorted({f"{e['library']} {e['version']}"
+                                      for e in up_to_date}))
+            self.console.append_ansi(
+                f"[i] On the latest release, not reported: {names}.\n")
         self.console.append_ansi(
-            f"\n{'=' * 80}\n[i] {len(libs)} library version(s), {total_vulns} "
-            f"CVE(s); {likely} with the vulnerable usage seen in the crawl. "
-            f"Scope: {scope}.\n"
-            f"[!] A vulnerable version is a finding even when its usage was not "
-            f"observed — 'not observed' means not seen in what was crawled, "
-            f"NOT confirmed safe. If the crawl was unauthenticated, re-run with "
-            f"a session so post-login functionality is covered. Confirm before "
-            f"reporting.\n{'=' * 80}\n")
+            f"[i] Scope: {scope}. {len(reported)} outdated/vulnerable "
+            f"version(s) reported.\n"
+            f"[!] 'Not observed' means the vulnerable usage was not seen in "
+            f"what was crawled — NOT confirmed safe. If the run was "
+            f"unauthenticated, re-run with a session so post-login "
+            f"functionality is covered. Confirm before reporting.\n"
+            f"{'=' * 80}\n")
+
+    def _jsinv_report_entry(self, lib, _tag, reported, up_to_date):
+        """Print one library-version — only when outdated or vulnerable."""
+        version_text = lib["version"] or "(version not determined)"
+        latest = lib.get("latest", "")
+        # Current & clean → one muted line, collected for the closing summary.
+        if lib.get("version") and lib.get("latest") and not lib.get("outdated") \
+                and not lib.get("vulns"):
+            up_to_date.append(lib)
+            self.console.append_ansi(
+                f"    [✔] {version_text} is the latest release — not "
+                f"reported.\n")
+            return
+
+        status = "OUTDATED" if lib.get("outdated") else ""
+        line = f"    {version_text}"
+        if status:
+            line += f"  [{status}"
+            line += f", latest {latest}]" if latest else "]"
+        self.console.append_ansi(line + "\n")
+
+        if lib.get("version") and lib.get("proof_url"):
+            src = ("Console/runtime" if lib.get("proof_where") == "runtime"
+                   else "File")
+            self.console.append_ansi(
+                f"    [PROOF]  cite this in the report:\n"
+                f"             {src}: {lib['proof_url']}\n")
+            if lib.get("proof_snippet") and \
+                    lib.get("proof_where") in ("content", "runtime"):
+                self.console.append_ansi(
+                    f"             {lib['proof_snippet']}\n")
+
+        if lib.get("version"):
+            try:
+                links = db.advisory_links(lib["library"], lib["version"])
+                self.console.append_ansi(
+                    "    [LINKS]  cross-check the full advisory list "
+                    "(OSV can lag these):\n")
+                for label, url in links:
+                    self.console.append_ansi(f"             {label}: {url}\n")
+            except Exception:                               # noqa: BLE001
+                pass
+
+        if lib.get("note"):
+            self.console.append_ansi(f"    [REVIEW]  {lib['note']}\n")
+            reported.append(lib)
+            return
+
+        reported.append(lib)
+        if not lib["vulns"]:
+            self.console.append_ansi(
+                "    [REVIEW]  Outdated, but the live OSV query returned no "
+                "CVE for this version — confirm against the links above "
+                "(OSV may lag the vendor databases).\n")
+            return
+
+        for v in sorted(lib["vulns"],
+                        key=lambda x: {"CRITICAL": 0, "HIGH": 1,
+                                       "MEDIUM": 2, "LOW": 3}.get(
+                                           x["severity"], 2)):
+            ids = ", ".join(v["cves"]) if v["cves"] else "(advisory)"
+            vtype = db.cve_type(v.get("summary", ""))
+            self.console.append_ansi(
+                f"\n  {_tag.get(v['severity'], '[MEDIUM]')}  {ids}"
+                + (f"  ({vtype})" if vtype else "") + f"  [{v['source']}]\n")
+            if v["summary"]:
+                self.console.append_ansi(f"           {v['summary']}\n")
+            if v["verdict"] == "likely":
+                self.console.append_ansi(
+                    "  [✖] LIKELY APPLIES — the vulnerable usage was found in "
+                    "this app's JavaScript.\n")
+                for ev in v["evidence"][:3]:
+                    self.console.append_ansi(f"           ↳ …{ev}…\n")
+            elif v["verdict"] == "not_observed":
+                pages = lib.get("pages_crawled", 0)
+                scope = lib.get("auth_scope", "unknown scope")
+                self.console.append_ansi(
+                    f"  [REVIEW]  Vulnerable version present; the usage was "
+                    f"NOT seen in the {pages} page(s) crawled ({scope}) — NOT "
+                    f"a clean result. Authenticated-only functionality may "
+                    f"still use it.\n")
+
+    def _jsinv_print_table(self, reported):
+        """A Markdown summary table of the outdated/vulnerable libraries,
+        ready to paste into a report."""
+        rows = []
+        for e in reported:
+            lib = e["library"]
+            ver = e.get("version") or "unknown"
+            latest = e.get("latest") or "?"
+            endpoint = e.get("proof_url", "")
+            if e.get("vulns"):
+                for v in e["vulns"]:
+                    cve = ", ".join(v["cves"]) if v["cves"] else "(advisory)"
+                    vtype = db.cve_type(v.get("summary", "")) or "see advisory"
+                    rows.append((lib, ver, endpoint, cve, vtype, latest))
+            else:
+                note = ("version not determined" if not e.get("version")
+                        else "Outdated — no known CVE (cross-check advisories)")
+                rows.append((lib, ver, endpoint, "—", note, latest))
+        if not rows:
+            self.console.append_ansi(
+                "\n[i] No outdated or vulnerable JavaScript libraries to "
+                "report — every detected library is on its latest release "
+                "with no known CVEs.\n")
+            return
+        self.console.append_ansi(
+            "\n" + "=" * 80 + "\n[*] Outdated / Vulnerable JavaScript "
+            "Libraries — summary (copy into your report)\n" + "=" * 80 + "\n")
+        header = ("| Library | Detected | Endpoint | CVE | Type / Title | "
+                  "Latest |")
+        sep = "|---|---|---|---|---|---|"
+        self.console.append_ansi(header + "\n" + sep + "\n")
+        for lib, ver, endpoint, cve, vtype, latest in rows:
+            vtype = (vtype[:60] + "…") if len(vtype) > 61 else vtype
+            self.console.append_ansi(
+                f"| {lib} | {ver} | {endpoint} | {cve} | {vtype} | "
+                f"{latest} |\n")
+        self.console.append_ansi("=" * 80 + "\n")

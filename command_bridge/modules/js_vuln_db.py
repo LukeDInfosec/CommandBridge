@@ -59,6 +59,55 @@ def in_range(version: str, below=None, at_or_above=None, exact=None) -> bool:
     return ok
 
 
+# ── latest-version lookup (npm registry) ─────────────────────────────────────
+#
+# The report should list a library only when it is OUTDATED (or vulnerable), so
+# the tool needs the current release to compare against. The npm registry is
+# the authoritative source and needs no key. Results are cached for the run.
+
+_LATEST_CACHE = {}
+NPM_REGISTRY = "https://registry.npmjs.org"
+
+
+def latest_version(library, timeout=10):
+    """The current npm release for a library id, or "" on any failure.
+
+    Keyed by the library id the detectors use; mapped to the npm package via
+    OSV_PACKAGE. Network/parse failures return "" so the caller simply cannot
+    judge 'outdated' for that one, rather than crashing or guessing.
+    """
+    pkg = OSV_PACKAGE.get(library, library)
+    if pkg in _LATEST_CACHE:
+        return _LATEST_CACHE[pkg]
+    import json
+    import urllib.request
+    url = f"{NPM_REGISTRY}/{urllib.parse.quote(pkg, safe='@')}/latest"
+    version = ""
+    try:
+        req = urllib.request.Request(
+            url, headers={"Accept": "application/json",
+                          "User-Agent": "CommandBridge-JS-Investigator"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        version = str(data.get("version") or "")
+    except Exception:                                       # noqa: BLE001
+        version = ""
+    _LATEST_CACHE[pkg] = version
+    return version
+
+
+def is_outdated(detected, latest):
+    """True when `detected` is strictly older than `latest`.
+
+    False when either is unknown/unparseable (we do not claim 'outdated' on a
+    version we cannot compare), and False when they are equal.
+    """
+    dt, lt = version_tuple(detected), version_tuple(latest)
+    if not dt or not lt:
+        return False
+    return dt < lt
+
+
 # ── 1. DETECTORS ─────────────────────────────────────────────────────────────
 #
 # Each library maps to a list of (where, regex). `where` is "uri" (match the
@@ -709,6 +758,38 @@ def library_names():
 # ── OSV.dev live supplement ──────────────────────────────────────────────────
 
 OSV_ENDPOINT = "https://api.osv.dev/v1/query"
+
+
+#: Keyword → short vulnerability-class label, for the report summary table.
+#: Ordered: the first match wins, so more specific classes come first.
+_CVE_TYPES = (
+    (r"prototype pollution", "Prototype Pollution"),
+    (r"request smuggl", "HTTP Request Smuggling"),
+    (r"desync", "Client-Side Desync"),
+    (r"cross[- ]?site script|xss", "XSS"),
+    (r"cross[- ]?site request for|csrf", "CSRF"),
+    (r"ssrf|server[- ]side request", "SSRF"),
+    (r"sql injection|sqli", "SQL Injection"),
+    (r"command inject|rce|remote code", "RCE"),
+    (r"redos|regular expression denial|catastrophic backtrack", "ReDoS"),
+    (r"denial of service|dos\b", "DoS"),
+    (r"open redirect", "Open Redirect"),
+    (r"path travers|directory travers", "Path Traversal"),
+    (r"information (disclosure|exposure)|data exposure|leak", "Info Disclosure"),
+    (r"deserial", "Insecure Deserialization"),
+    (r"bypass", "Security Bypass"),
+    (r"inject", "Injection"),
+    (r"overflow", "Buffer Overflow"),
+)
+
+
+def cve_type(summary):
+    """A short vulnerability-class tag from an advisory summary, or ""."""
+    text = (summary or "").lower()
+    for pattern, label in _CVE_TYPES:
+        if re.search(pattern, text):
+            return label
+    return ""
 
 
 def advisory_links(library, version):
