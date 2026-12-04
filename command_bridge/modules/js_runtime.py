@@ -119,5 +119,7 @@ def probe_versions(url, headers=None, cookies=None, library_ids=None,
     if "__error__" in data:
         say(f"    [i] Runtime version check could not run: {data['__error__']}"
             f"; keeping the static result.\n")
+        for frame in (data.get("trace") or [])[-4:]:
+            say(f"        {frame}\n")
         return {}
     return {k: v for k, v in data.items() if v}

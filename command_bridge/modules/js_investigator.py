@@ -811,12 +811,15 @@ class JsInvestigatorMixin:
                              "cross-check the reference below")
                 self.console.append_ansi(f"— | {note} |\n")
 
-            # External reference for the report.
+            # A rule between the CVE list and the references, so each block is
+            # easy to read and lift into a report.
+            self.console.append_ansi("\n" + "-" * 80 + "\n")
+            # External references for the report.
             try:
                 links = dict(db.advisory_links(lib, ver))
                 if links.get("Snyk"):
                     self.console.append_ansi(
-                        f"\nSnyk Reference: {links['Snyk']}\n")
+                        f"Snyk Reference: {links['Snyk']}\n")
                 if links.get("OSV"):
                     self.console.append_ansi(
                         f"OSV Reference:  {links['OSV']}\n")
