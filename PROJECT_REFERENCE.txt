@@ -19,6 +19,29 @@ HOW TO USE THIS FILE
  CHANGELOG (most recent first)
 ================================================================================
 
+## 2026-12-04 — SUMMARY BLOCKS SELF-CONTAINED (6.12.41)
+
+Reference lines were printed after a "----" rule, which read as the block's
+end — so the Snyk/OSV links looked like they belonged to the NEXT library.
+Reordered: within each block, header → CVE lines → Snyk/OSV references, then a
+"=" divider that CLOSES the block. References now sit clearly under their own
+library, and each block is separated by the closing divider.
+
+
+## 2026-12-04 — DIAGNOSE BROKEN APT PLAYWRIGHT DRIVER (6.12.40)
+
+The async child surfaced the real runtime-probe failure on the user's Kali:
+"Connection closed while reading from the driver", from
+/usr/lib/python3/dist-packages/playwright — i.e. the Debian/Kali APT package
+(python3-playwright) ships a broken/incomplete Node driver. `playwright install
+chromium` installs browsers, not the driver, so it does not fix this. The child
+now detects this specific error and reports the fix: install Playwright from
+pip (ideally a venv) — pip install --upgrade playwright ; python3 -m playwright
+install chromium ; python3 -m playwright install-deps — and run CommandBridge
+with that same Python. NOTE: this also affects the Active Scanner's browser
+features, which use the same Playwright. Not a code bug — environment fix.
+
+
 ## 2026-12-04 — ASYNC PLAYWRIGHT CHILD + SUMMARY SEPARATORS (6.12.39)
 
  - Runtime probe still failed with "'PlaywrightContextManager' object has no
