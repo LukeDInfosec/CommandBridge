@@ -811,18 +811,17 @@ class JsInvestigatorMixin:
                              "cross-check the reference below")
                 self.console.append_ansi(f"— | {note} |\n")
 
-            # A rule between the CVE list and the references, so each block is
-            # easy to read and lift into a report.
-            self.console.append_ansi("\n" + "-" * 80 + "\n")
-            # External references for the report.
+            # References belong to THIS library — kept inside the block, above
+            # the divider that closes it, so they can't read as the next one's.
             try:
                 links = dict(db.advisory_links(lib, ver))
                 if links.get("Snyk"):
                     self.console.append_ansi(
-                        f"Snyk Reference: {links['Snyk']}\n")
+                        f"\nSnyk Reference: {links['Snyk']}\n")
                 if links.get("OSV"):
                     self.console.append_ansi(
                         f"OSV Reference:  {links['OSV']}\n")
             except Exception:                              # noqa: BLE001
                 pass
-        self.console.append_ansi("=" * 80 + "\n")
+            # The divider CLOSES this block, so the next library starts clean.
+            self.console.append_ansi("\n" + "=" * 80 + "\n")
