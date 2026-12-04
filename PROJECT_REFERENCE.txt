@@ -19,6 +19,31 @@ HOW TO USE THIS FILE
  CHANGELOG (most recent first)
 ================================================================================
 
+## 2026-12-04 — RUNTIME PROBE RUNS IN A SUBPROCESS (no freeze) (6.12.35)
+
+The runtime version check was raising AttributeError on a user's Kali and —
+worse — FREEZING the whole UI (clicks/close unresponsive) at that phase.
+Cause: Playwright's sync API is unreliable off the main thread; on that install
+it deadlocked while holding the GIL, which locks the Qt event loop.
+
+Fix: the browser now runs in a SEPARATE PROCESS. New
+modules/_js_runtime_child.py is a standalone script (stdlib + Playwright only,
+never imports command_bridge) that takes a JSON config {url, headers, cookies,
+exprs, timeout_ms} and prints one JSON object — {lib: version} or
+{"__error__": msg}. js_runtime.probe_versions writes the config to a temp file
+and calls it with subprocess.run(timeout=page_timeout+25s):
+  - subprocess.run releases the GIL while waiting, so the Qt/UI thread keeps
+    running — no more freeze;
+  - the hard timeout means it can never hang the run;
+  - the child gets a clean main thread, so the AttributeError/greenlet/signal
+    issues cannot occur;
+  - the real error message is now surfaced ("could not run: <msg>") instead of
+    just the exception type.
+Behaviour is otherwise identical (same accessors, same auth cookies/headers,
+same graceful fallback to the static result). test_js_runtime still green (now
+exercising the subprocess path).
+
+
 ## 2026-12-04 — JS INVESTIGATOR: OUTDATED-ONLY + MULTI-VERSION + TABLE (6.12.34)
 
 Three report-focused changes.
