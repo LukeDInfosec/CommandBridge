@@ -64,6 +64,15 @@ MAX_JS_BYTES = 3_000_000
 SCRIPT_SRC_RE = re.compile(r"""<script[^>]+src\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE)
 JS_REF_RE = re.compile(r"""['"]([^'"]+?\.js(?:\?[^'"]*)?)['"]""", re.IGNORECASE)
 HREF_RE = re.compile(r"""<a[^>]+href\s*=\s*['"]([^'"#]+)['"]""", re.IGNORECASE)
+# Stylesheets. Many front-end libraries (Bootstrap, Font Awesome, Bulma,
+# Foundation, Animate.css, Swiper …) ship their version ONLY in the CSS banner
+# — e.g. bootstrap.min.css opens with "/*! Bootstrap v3.1.1 ...". A JS-only
+# crawl misses these entirely, so the Investigator collects CSS too.
+CSS_LINK_RE = re.compile(
+    r"""<link[^>]+href\s*=\s*['"]([^'"]+?\.css(?:\?[^'"]*)?)['"]""",
+    re.IGNORECASE)
+CSS_REF_RE = re.compile(r"""['"]([^'"]+?\.css(?:\?[^'"]*)?)['"]""",
+                        re.IGNORECASE)
 SOURCEMAP_REF_RE = re.compile(r"//[#@]\s*sourceMappingURL=(\S+)")
 
 

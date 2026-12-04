@@ -182,6 +182,36 @@ DETECTORS = {
         ("uri", r"chart[.-]" + _V),
     ],
 
+    # ── CSS-shipped front-end libraries ──────────────────────────────────
+    # These disclose their version in the CSS banner (and sometimes only
+    # there — e.g. bootstrap.min.css under a bower/ path with no version in
+    # the file name). The Investigator now collects and scans CSS, so these
+    # are caught the same way a JS banner is.
+    "font-awesome": [
+        ("content", r"Font\s*Awesome(?:\s+Free|\s+Pro)?[^\n]{0,30}?" + _V),
+        ("uri", r"font-?awesome[.-]" + _V),
+    ],
+    "bulma": [
+        ("content", r"bulma(?:\.io)?\s+v?" + _V),
+        ("uri", r"bulma[.-]" + _V),
+    ],
+    "foundation-sites": [
+        ("content", r"Foundation(?: for Sites)?[^\n]{0,20}?v?" + _V),
+        ("uri", r"foundation[.-]" + _V),
+    ],
+    "animate.css": [
+        ("content", r"Animate\.css[^\n]{0,40}?" + _V),
+        ("uri", r"animate[.-]" + _V),
+    ],
+    "normalize.css": [
+        ("content", r"normalize\.css v?" + _V),
+        ("uri", r"normalize[.-]" + _V),
+    ],
+    "tailwindcss": [
+        ("content", r"tailwindcss\s+v?" + _V),
+        ("uri", r"tailwind[.-]" + _V),
+    ],
+
     # ── modern frameworks / build outputs ────────────────────────────────
     # Several of these do not expose their version in the client bundle
     # (Next.js, Nuxt, SvelteKit, Remix). They are presence-only detectors:
@@ -294,6 +324,10 @@ OSV_PACKAGE = {
     "popper": "@popperjs/core", "datatables": "datatables.net",
     "highcharts": "highcharts", "leaflet": "leaflet", "video.js": "video.js",
     "core-js": "core-js", "redux": "redux", "rxjs": "rxjs",
+    # CSS-shipped libraries → their npm package.
+    "font-awesome": "@fortawesome/fontawesome-free", "bulma": "bulma",
+    "foundation-sites": "foundation-sites", "animate.css": "animate.css",
+    "normalize.css": "normalize.css", "tailwindcss": "tailwindcss",
 }
 
 

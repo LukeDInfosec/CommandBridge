@@ -25,7 +25,8 @@ from PyQt6.QtWidgets import QMessageBox
 
 from command_bridge.modules import js_vuln_db as db
 from command_bridge.modules.js_analysis import (
-    SCRIPT_SRC_RE, JS_REF_RE, HREF_RE, _registrable_domain, _ctx, _UA,
+    SCRIPT_SRC_RE, JS_REF_RE, HREF_RE, CSS_LINK_RE, CSS_REF_RE,
+    _registrable_domain, _ctx, _UA,
 )
 from urllib import request as _urlrequest
 
@@ -130,10 +131,14 @@ class _InvestigatorWorker(QObject):
         return host and (host == self.base_host
                          or _registrable_domain(host) == self.base_domain)
 
-    # ── spider: pages in scope → every JS URL they reference ─────────────────
+    # ── spider: pages in scope → every JS / CSS URL they reference ───────────
     def _spider(self):
         start = self.target if "://" in self.target else f"{self.scheme}://{self.target}"
-        queue, visited, js_urls, pages = [(start, 0)], set(), set(), 0
+        queue, visited, assets, pages = [(start, 0)], set(), set(), 0
+        # Version banners also appear inline in the HTML pages themselves, so
+        # detection is run opportunistically over each page body as it is
+        # crawled; the hits are merged in run().
+        self._inline_hits = []
         while queue and pages < MAX_PAGES:
             url, depth = queue.pop(0)
             if url in visited:
@@ -145,21 +150,37 @@ class _InvestigatorWorker(QObject):
             pages += 1
             self.progress.emit(f"    [crawl {pages}/{MAX_PAGES}] {url}\n")
             for m in SCRIPT_SRC_RE.finditer(body):
-                js_urls.add(urljoin(url, m.group(1)))
+                assets.add(urljoin(url, m.group(1)))
             for m in JS_REF_RE.finditer(body):
-                js_urls.add(urljoin(url, m.group(1)))
+                assets.add(urljoin(url, m.group(1)))
+            # Stylesheets — this is where Bootstrap/Font Awesome/etc. disclose
+            # their version when the .js is absent or unversioned.
+            for m in CSS_LINK_RE.finditer(body):
+                assets.add(urljoin(url, m.group(1)))
+            for m in CSS_REF_RE.finditer(body):
+                assets.add(urljoin(url, m.group(1)))
+            # Banners disclosed directly in the HTML (inline comments, a
+            # generator meta tag, a versioned path in the markup).
+            try:
+                for hit in db.detect_detailed(url, body[:DETECT_SLICE_PER_FILE]):
+                    self._inline_hits.append(hit)
+            except Exception:                              # noqa: BLE001
+                pass
             if depth < MAX_DEPTH:
                 for m in HREF_RE.finditer(body):
                     nxt = urljoin(url, m.group(1))
                     h = urlparse(nxt).hostname
-                    # Crawl pages in scope only; JS from anywhere is still
-                    # collected (it is the app's attack surface).
+                    # Crawl pages in scope only; assets from anywhere are still
+                    # collected (they are the app's attack surface).
                     if nxt.startswith("http") and self._same_site(h) \
                             and nxt not in visited:
                         queue.append((nxt, depth + 1))
-        return sorted({u for u in js_urls
-                       if ".js" in urlparse(u).path.lower()
-                       or u.lower().endswith(".js")})
+
+        def _is_asset(u):
+            path = urlparse(u).path.lower()
+            return (".js" in path or path.endswith(".js")
+                    or ".css" in path or path.endswith(".css"))
+        return sorted({u for u in assets if _is_asset(u)})
 
     # ── run ──────────────────────────────────────────────────────────────────
     def run(self):
@@ -195,10 +216,13 @@ class _InvestigatorWorker(QObject):
                 status, ct, body = self._get(url)
                 if not body:
                     continue
-                # Keep only a bounded slice of each file, and stop growing the
-                # corpus once the total budget is reached — detection has
-                # already run on every file; only the grep corpus is capped.
-                if not budget_hit:
+                is_css = (".css" in urlparse(url).path.lower()
+                          or "css" in (ct or "").lower())
+                # Only JavaScript feeds the sink-usage grep; a stylesheet is
+                # scanned for its version banner but has no JS sinks. Keep only
+                # a bounded slice of each JS file, and stop growing the corpus
+                # once the total budget is reached.
+                if not budget_hit and not is_css:
                     slice_ = body[:INVESTIGATE_SLICE_PER_FILE]
                     if app_js_bytes + len(slice_) > INVESTIGATE_TOTAL_BUDGET:
                         slice_ = slice_[:max(
@@ -238,6 +262,19 @@ class _InvestigatorWorker(QObject):
                     "usage check to keep memory bounded.\n")
             app_js = "\n".join(app_js_parts)
             app_js_parts = None      # release the parts before investigating
+
+            # Merge version banners found inline in the crawled HTML pages.
+            for hit in getattr(self, "_inline_hits", []):
+                lib, ver = hit["library"], hit["version"]
+                detected.setdefault(lib, set()).add(ver)
+                where.setdefault((lib, ver), hit.get("proof_url", self.target))
+                key = (lib, ver)
+                have = proof.get(key)
+                if have is None or (hit["where"] == "content"
+                                    and have.get("where") != "content"):
+                    proof[key] = {"url": hit.get("proof_url", ""),
+                                  "snippet": hit.get("snippet", ""),
+                                  "where": hit.get("where", "content")}
 
             # ── runtime version probe (the Wappalyzer-style ground truth) ──
             # Read window.<lib>.version etc. from the live, authenticated page.
