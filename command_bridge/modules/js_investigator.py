@@ -729,40 +729,97 @@ class JsInvestigatorMixin:
                     f"a clean result. Authenticated-only functionality may "
                     f"still use it.\n")
 
+    #: Report-friendly display names where simple capitalisation is wrong.
+    _JSINV_DISPLAY = {
+        "jquery": "jQuery", "jquery-ui": "jQuery UI",
+        "jquery-migrate": "jQuery Migrate", "next.js": "Next.js",
+        "nuxt": "Nuxt", "angularjs": "AngularJS", "angular": "Angular",
+        "react": "React", "react-dom": "React DOM", "vue": "Vue",
+        "lodash": "Lodash", "underscore": "Underscore.js",
+        "handlebars": "Handlebars", "moment": "Moment.js", "d3": "D3.js",
+        "three.js": "Three.js", "chart.js": "Chart.js", "video.js": "Video.js",
+        "dompurify": "DOMPurify", "ckeditor": "CKEditor", "tinymce": "TinyMCE",
+        "mootools": "MooTools", "gsap": "GSAP", "rxjs": "RxJS",
+        "font-awesome": "Font Awesome", "bulma": "Bulma",
+        "foundation-sites": "Foundation", "animate.css": "Animate.css",
+        "normalize.css": "normalize.css", "tailwindcss": "Tailwind CSS",
+        "core-js": "core-js", "dayjs": "Day.js", "swiper": "Swiper",
+        "highcharts": "Highcharts", "leaflet": "Leaflet", "popper": "Popper.js",
+        "select2": "Select2", "backbone": "Backbone.js", "knockout": "Knockout",
+        "ember": "Ember.js", "preact": "Preact", "svelte": "Svelte",
+        "remix": "Remix", "redux": "Redux", "axios": "Axios",
+        "bootstrap": "Bootstrap", "prototype": "Prototype",
+    }
+
+    def _jsinv_pretty(self, library):
+        """Report-friendly library name ('jquery' → 'jQuery')."""
+        if library in self._JSINV_DISPLAY:
+            return self._JSINV_DISPLAY[library]
+        return library[:1].upper() + library[1:] if library else library
+
     def _jsinv_print_table(self, reported):
-        """A Markdown summary table of the outdated/vulnerable libraries,
-        ready to paste into a report."""
-        rows = []
+        """Per-library summary blocks for the report: a header naming the
+        vulnerable software and its latest release, then one line per CVE."""
+        # Group by (library, detected version) so each version is its own block.
+        groups = {}
+        order = []
         for e in reported:
-            lib = e["library"]
-            ver = e.get("version") or "unknown"
-            latest = e.get("latest") or "?"
-            endpoint = e.get("proof_url", "")
-            if e.get("vulns"):
-                for v in e["vulns"]:
-                    cve = ", ".join(v["cves"]) if v["cves"] else "(advisory)"
-                    vtype = db.cve_type(v.get("summary", "")) or "see advisory"
-                    rows.append((lib, ver, endpoint, cve, vtype, latest))
-            else:
-                note = ("version not determined" if not e.get("version")
-                        else "Outdated — no known CVE (cross-check advisories)")
-                rows.append((lib, ver, endpoint, "—", note, latest))
-        if not rows:
+            key = (e["library"], e.get("version") or "unknown")
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(e)
+
+        if not reported:
             self.console.append_ansi(
                 "\n[i] No outdated or vulnerable JavaScript libraries to "
                 "report — every detected library is on its latest release "
                 "with no known CVEs.\n")
             return
+
         self.console.append_ansi(
             "\n" + "=" * 80 + "\n[*] Outdated / Vulnerable JavaScript "
             "Libraries — summary (copy into your report)\n" + "=" * 80 + "\n")
-        header = ("| Library | Detected | Endpoint | CVE | Type / Title | "
-                  "Latest |")
-        sep = "|---|---|---|---|---|---|"
-        self.console.append_ansi(header + "\n" + sep + "\n")
-        for lib, ver, endpoint, cve, vtype, latest in rows:
-            vtype = (vtype[:60] + "…") if len(vtype) > 61 else vtype
+
+        for (lib, ver) in order:
+            entries = groups[(lib, ver)]
+            latest = next((e.get("latest") for e in entries
+                           if e.get("latest")), "") or "unknown"
+            endpoint = next((e.get("proof_url") for e in entries
+                             if e.get("proof_url")), "")
+            where = next((e.get("proof_where") for e in entries
+                          if e.get("proof_url")), "")
+            endpoint_label = endpoint
+            if where == "runtime":
+                endpoint_label = f"{endpoint}  (read live via console)"
+
             self.console.append_ansi(
-                f"| {lib} | {ver} | {endpoint} | {cve} | {vtype} | "
-                f"{latest} |\n")
+                f"\nVulnerable Software: {self._jsinv_pretty(lib)} V{ver}\n"
+                f"Latest Version: {latest}\n"
+                f"Detected Endpoint: {endpoint_label}\n\n")
+
+            printed_any = False
+            for e in entries:
+                for v in (e.get("vulns") or []):
+                    cve = ", ".join(v["cves"]) if v["cves"] else "(advisory)"
+                    vtype = db.cve_type(v.get("summary", "")) or "see advisory"
+                    self.console.append_ansi(f"{cve} | {vtype} |\n")
+                    printed_any = True
+            if not printed_any:
+                note = ("version not determined" if ver == "unknown"
+                        else "Outdated — no known CVE from the live query; "
+                             "cross-check the reference below")
+                self.console.append_ansi(f"— | {note} |\n")
+
+            # External reference for the report.
+            try:
+                links = dict(db.advisory_links(lib, ver))
+                if links.get("Snyk"):
+                    self.console.append_ansi(
+                        f"\nSnyk Reference: {links['Snyk']}\n")
+                if links.get("OSV"):
+                    self.console.append_ansi(
+                        f"OSV Reference:  {links['OSV']}\n")
+            except Exception:                              # noqa: BLE001
+                pass
         self.console.append_ansi("=" * 80 + "\n")
