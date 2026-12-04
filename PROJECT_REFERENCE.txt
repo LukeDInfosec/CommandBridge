@@ -19,6 +19,16 @@ HOW TO USE THIS FILE
  CHANGELOG (most recent first)
 ================================================================================
 
+## 2026-12-04 — DEDUPE REPEATED CVEs IN THE SUMMARY (6.12.42)
+
+OSV returns overlapping advisories — one jQuery UI record lists CVE-2021-41182/
+41183/41184 together, with standalone records also for 41183 and 41184 — so the
+summary repeated CVEs. _jsinv_print_table now collapses to one line per UNIQUE
+CVE id (splitting grouped advisories), keeping the most specific type seen, so
+each CVE appears exactly once. Advisories with no CVE id print once as
+"(advisory)".
+
+
 ## 2026-12-04 — SUMMARY BLOCKS SELF-CONTAINED (6.12.41)
 
 Reference lines were printed after a "----" rule, which read as the block's
