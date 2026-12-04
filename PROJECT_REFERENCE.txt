@@ -19,6 +19,43 @@ HOW TO USE THIS FILE
  CHANGELOG (most recent first)
 ================================================================================
 
+## 2026-12-04 — JS INVESTIGATOR: OUTDATED-ONLY + MULTI-VERSION + TABLE (6.12.34)
+
+Three report-focused changes.
+
+1. Report OUTDATED/vulnerable only. New js_vuln_db.latest_version(library)
+   queries the npm registry (registry.npmjs.org/<pkg>/latest, cached per run,
+   "" on failure) and is_outdated(detected, latest) compares. A library on its
+   latest release with no CVEs is NOT reported — just noted in a closing "on
+   the latest release, not reported: …" line. Outdated OR vulnerable → report.
+   A version that can't be judged (unknown version, or npm unreachable) is
+   surfaced as [REVIEW], never silently dropped.
+
+2. Multiple versions of one library. Entries are grouped by library; when more
+   than one version is seen (e.g. Bootstrap 3.1.1 disclosed in a CSS banner AND
+   3.3.7 read from the live page via $.fn.tooltip.Constructor.VERSION), the
+   output shows "[!] Multiple versions of <lib> found (N)" and enumerates each
+   with its source — "#1 File: <url>", "#2 Console/runtime: <url>" — with the
+   proof snippet. The runtime probe is the "console command" that reveals a
+   loaded JS version differing from the static/CSS one.
+
+3. Copy-paste summary table. After the run, a Markdown table of the outdated/
+   vulnerable libraries for the report:
+     | Library | Detected | Endpoint | CVE | Type / Title | Latest |
+   One row per CVE (type derived by js_vuln_db.cve_type: XSS, Prototype
+   Pollution, HTTP Request Smuggling, Client-Side Desync, ReDoS, …); outdated-
+   but-no-CVE rows say so. Nothing outdated/vulnerable → a one-line "nothing to
+   report" instead.
+
+Worker: each library-version entry now carries latest / outdated /
+sibling_versions. Display rewritten: _jsinv_report_entry (per version, outdated/
+vulnerable only) and _jsinv_print_table (the summary).
+
+Tests: test_js_vuln_db +is_outdated / cve_type / latest_version (monkeypatched,
+no network) → 45; test_js_investigator asserts Bootstrap/jQuery flagged outdated
+against pinned latest versions → 20. Full suite green.
+
+
 ## 2026-12-04 — JS INVESTIGATOR: SCAN CSS + INLINE HTML BANNERS (6.12.33)
 
 Reported miss: Bootstrap v3.1.1 disclosed in bootstrap.min.css's banner, under
