@@ -135,6 +135,12 @@ def main():
     result_box = {}
     finished = {"done": False}
 
+    # Deterministic 'latest' versions, so the outdated logic is tested without
+    # hitting the npm registry.
+    ji.db._LATEST_CACHE.clear()
+    ji.db.latest_version = lambda library, timeout=10: {
+        "bootstrap": "5.3.3", "jquery": "3.7.1", "next.js": ""}.get(library, "")
+
     # runtime=False keeps this test static-only, fast and deterministic; the
     # runtime browser probe has its own test (test_js_runtime.py).
     worker = ji._InvestigatorWorker(base, use_osv=False, runtime=False)
@@ -203,6 +209,12 @@ def main():
     check("   at the version in the banner", bs.get("version"), "3.1.1")
     check("   citing the .css file as proof",
           "bootstrap.min.css" in (bs.get("proof_url") or ""))
+    check("   and is flagged OUTDATED against the latest release",
+          bs.get("outdated"), True)
+    check("   carrying the latest version for the report",
+          bs.get("latest"), "5.3.3")
+    check("jQuery 3.3.1 is flagged outdated against 3.7.1",
+          jq.get("outdated"), True)
     check("no error was raised during the run",
           result_box.get("error", ""), "")
 

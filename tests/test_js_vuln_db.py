@@ -116,6 +116,61 @@ def main():
     check("a vuln with no pattern set returns 'manual'",
           db.investigate(None, vulnerable_app)[0], "manual")
 
+    print("\n\033[1mOSV severity from CVSS vectors\033[0m")
+    def sev(vec):
+        return db._osv_severity({"severity": [{"type": "CVSS_V3",
+                                               "score": vec}]})
+    check("a 9.8 vector is Critical",
+          sev("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), "CRITICAL")
+    check("a 7.5 vector is High",
+          sev("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"), "HIGH")
+    check("a low vector is Low",
+          sev("CVSS:3.1/AV:N/AC:H/PR:H/UI:R/S:U/C:L/I:N/A:N"), "LOW")
+    check("a clean GHSA label still wins",
+          db._osv_severity({"database_specific": {"severity": "MODERATE"}}),
+          "MEDIUM")
+
+    print("\n\033[1mAuthoritative cross-check links\033[0m")
+    links = dict(db.advisory_links("next.js", "15.5.28"))
+    check("Snyk link points at the exact npm version",
+          links.get("Snyk"),
+          "https://security.snyk.io/package/npm/next/15.5.28")
+    check("an OSV link is offered too", "OSV" in links)
+
+    print("\n\033[1mOutdated detection + CVE typing\033[0m")
+    check("an older version is outdated", db.is_outdated("3.1.1", "5.3.3"))
+    check("the latest version is not outdated",
+          db.is_outdated("5.3.3", "5.3.3"), False)
+    check("an unknown latest is never called outdated",
+          db.is_outdated("3.1.1", ""), False)
+    check("XSS is typed", db.cve_type("reflected cross-site scripting"), "XSS")
+    check("request smuggling is typed",
+          db.cve_type("HTTP request smuggling"), "HTTP Request Smuggling")
+    check("prototype pollution is typed",
+          db.cve_type("prototype pollution"), "Prototype Pollution")
+    # latest_version without touching the network.
+    import urllib.request as _ur
+    db._LATEST_CACHE.clear()
+
+    class _Resp:
+        def __init__(self, body):
+            self._b = body
+        def read(self):
+            return self._b
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    _orig = _ur.urlopen
+    _ur.urlopen = lambda *a, **k: _Resp(b'{"version":"3.7.1"}')
+    try:
+        check("latest_version reads the npm registry version",
+              db.latest_version("jquery"), "3.7.1")
+        check("and caches it", db._LATEST_CACHE.get("jquery"), "3.7.1")
+    finally:
+        _ur.urlopen = _orig
+        db._LATEST_CACHE.clear()
+
     print("\n\033[1mOSV plumbing (no network needed)\033[0m")
     check("every bundled library maps to an OSV package name",
           all(lib in db.OSV_PACKAGE for lib in db.DETECTORS))
